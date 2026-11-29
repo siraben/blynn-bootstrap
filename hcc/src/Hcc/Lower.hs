@@ -1046,9 +1046,8 @@ coerceScalar :: CType -> Operand -> CompileM ([Instr], Operand)
 coerceScalar ty op = case ty of
   CBool -> coerceBool op
   CFloat -> coerceScalar CInt op
-  _ -> do
-    integer <- isIntegerTypeM ty
-    if not integer
+  _ ->
+    if not (isIntegerType ty)
       then pure ([], op)
       else do
         size <- typeSize ty
@@ -1371,10 +1370,8 @@ conditionalType yes no = do
   yesTy <- exprType yes
   noTy <- exprType no
   case (yesTy, noTy) of
-    (Just a, Just b) -> do
-      ai <- isIntegerTypeM a
-      bi <- isIntegerTypeM b
-      if (ai || isFloatingType a) && (bi || isFloatingType b)
+    (Just a, Just b) ->
+      if (isIntegerType a || isFloatingType a) && (isIntegerType b || isFloatingType b)
         then do
           ty <- arithmeticTypeFromOperands yes yesTy no noTy
           pure (Just ty)
@@ -1509,38 +1506,9 @@ loadInstr out ty addr = do
         then (if signed then ILoadS32 else ILoad32) out addr
         else ILoad64 out addr)
 
-isSignedIntegerType :: CType -> Bool
-isSignedIntegerType ty = case ty of
-  CChar -> True
-  CShort -> True
-  CInt -> True
-  CLong -> True
-  CLongLong -> True
-  CEnum _ -> True
-  CNamed name -> isSignedNamedInteger name
-  _ -> False
-
-isIntegerTypeM :: CType -> CompileM Bool
-isIntegerTypeM ty = case ty of
-  CChar -> pure True
-  CShort -> pure True
-  CUnsignedChar -> pure True
-  CUnsignedShort -> pure True
-  CInt -> pure True
-  CUnsigned -> pure True
-  CLong -> pure True
-  CUnsignedLong -> pure True
-  CLongLong -> pure True
-  CUnsignedLongLong -> pure True
-  CBool -> pure True
-  CEnum _ -> pure True
-  CNamed name -> pure (isNamedInteger name)
-  _ -> pure False
-
 promoteIntegerType :: CType -> CompileM CType
-promoteIntegerType ty = do
-  integer <- isIntegerTypeM ty
-  if not integer
+promoteIntegerType ty =
+  if not (isIntegerType ty)
     then pure ty
     else do
       size <- typeSize ty
@@ -1583,13 +1551,6 @@ usualArithmeticTypes leftTy0 rightTy0 =
                   then pure signedTy
                   else pure (correspondingUnsigned signedTy)
 
-isFloatingType :: CType -> Bool
-isFloatingType ty = case ty of
-  CFloat -> True
-  CDouble -> True
-  CLongDouble -> True
-  _ -> False
-
 usualFloatingType :: CType -> CType -> CType
 usualFloatingType leftTy rightTy
   | isLongDoubleType leftTy || isLongDoubleType rightTy = CLongDouble
@@ -1607,9 +1568,8 @@ isDoubleType ty = case ty of
   _ -> False
 
 canonicalIntegerType :: CType -> CompileM CType
-canonicalIntegerType ty = do
-  integer <- isIntegerTypeM ty
-  if not integer
+canonicalIntegerType ty =
+  if not (isIntegerType ty)
     then pure ty
     else case ty of
       CInt -> pure ty
@@ -2031,9 +1991,8 @@ constantData ty value =
 castConstant :: CType -> Constant -> CompileM Constant
 castConstant ty value = case ty of
   CBool -> pure (constantInt 1 (boolToInt (constantTrue value)))
-  _ -> do
-    integer <- isIntegerTypeM ty
-    if integer || isPointerType ty
+  _ ->
+    if isIntegerType ty || isPointerType ty
       then do
         size <- typeSize ty
         pure (constantConvert size (isUnsignedType ty || isPointerType ty) value)
@@ -2211,16 +2170,3 @@ comparisonOp op ty = case op of
   ">" -> if isUnsignedType ty then IUGt else IGt
   ">=" -> if isUnsignedType ty then IUGe else IGe
   _ -> IEq
-
-isUnsignedType :: CType -> Bool
-isUnsignedType ty = case ty of
-  CUnsigned -> True
-  CUnsignedChar -> True
-  CUnsignedShort -> True
-  CUnsignedLong -> True
-  CUnsignedLongLong -> True
-  CBool -> True
-  CPtr _ -> True
-  CArray _ _ -> True
-  CNamed name -> isNamedInteger name && not (isSignedNamedInteger name)
-  _ -> False
