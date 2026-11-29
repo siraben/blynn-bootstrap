@@ -13,12 +13,12 @@ import BootstrapTypes
 import TypesAst
 import CompileM
 
-aggregateFields :: CType -> CompileM (Maybe (Bool, [Field]))
+aggregateFields :: CType -> CompileM (Maybe (AggregateKind, [Field]))
 aggregateFields ty = case ty of
-  CStructDef fields -> pure (Just (False, fields))
-  CUnionDef fields -> pure (Just (True, fields))
-  CStructNamed _ fields -> pure (Just (False, fields))
-  CUnionNamed _ fields -> pure (Just (True, fields))
+  CStructDef fields -> pure (Just (StructKind, fields))
+  CUnionDef fields -> pure (Just (UnionKind, fields))
+  CStructNamed _ fields -> pure (Just (StructKind, fields))
+  CUnionNamed _ fields -> pure (Just (UnionKind, fields))
   CStruct name -> lookupStruct name
   CUnion name -> lookupStruct name
   CNamed name -> lookupStruct name
