@@ -1,8 +1,8 @@
 module LowerRegisters
-  ( registerTypeIntroductions
+  ( registerTypeIntros
   , registerExternGlobals
-  , registerExprIntroductions
-  , registerDiscardedExprIntroductions
+  , registerExprIntros
+  , registerDiscardedExprIntros
   ) where
 
 import Base
@@ -11,51 +11,51 @@ import CompileM
 
 registerExternGlobals :: [(CType, String)] -> CompileM ()
 registerExternGlobals = mapM_ $ \(ty, name) -> do
-    registerTypeIntroductions ty
+    registerTypeIntros ty
     bindGlobal name ty
 
-registerFieldIntroductionsIn :: Bool -> [Field] -> CompileM ()
-registerFieldIntroductionsIn unevaluated = mapM_ $ \(Field ty _) -> registerTypeIntroductionsIn unevaluated ty
+registerFieldIntrosIn :: Bool -> [Field] -> CompileM ()
+registerFieldIntrosIn unevaluated = mapM_ $ \(Field ty _) -> registerTypeIntrosIn unevaluated ty
 
-registerTypeIntroductions :: CType -> CompileM ()
-registerTypeIntroductions = registerTypeIntroductionsIn False
+registerTypeIntros :: CType -> CompileM ()
+registerTypeIntros = registerTypeIntrosIn False
 
-registerTypeIntroductionsIn :: Bool -> CType -> CompileM ()
-registerTypeIntroductionsIn unevaluated ty = case ty of
-  CPtr inner -> registerTypeIntroductionsIn unevaluated inner
+registerTypeIntrosIn :: Bool -> CType -> CompileM ()
+registerTypeIntrosIn unevaluated ty = case ty of
+  CPtr inner -> registerTypeIntrosIn unevaluated inner
   CArray inner bound -> do
-    registerTypeIntroductionsIn unevaluated inner
-    maybe (pure ()) (registerExprIntroductionsIn unevaluated) bound
+    registerTypeIntrosIn unevaluated inner
+    maybe (pure ()) (registerExprIntrosIn unevaluated) bound
   CFunc ret params -> do
-    registerTypeIntroductionsIn unevaluated ret
-    mapM_ (registerTypeIntroductionsIn unevaluated) params
+    registerTypeIntrosIn unevaluated ret
+    mapM_ (registerTypeIntrosIn unevaluated) params
   CStructNamed name fields -> do
-    registerFieldIntroductionsIn unevaluated fields
+    registerFieldIntrosIn unevaluated fields
     bindStruct name False fields
   CUnionNamed name fields -> do
-    registerFieldIntroductionsIn unevaluated fields
+    registerFieldIntrosIn unevaluated fields
     bindStruct name True fields
   CStructDef fields ->
-    registerFieldIntroductionsIn unevaluated fields
+    registerFieldIntrosIn unevaluated fields
   CUnionDef fields ->
-    registerFieldIntroductionsIn unevaluated fields
+    registerFieldIntrosIn unevaluated fields
   _ -> pure ()
 
 -- Type queries may skip operands whose types do not affect the result. Preserve
 -- their syntactic introductions without evaluating them. Resolve calls here at
 -- sizeof boundaries and in discarded bootstrap diagnostic arguments; evaluated
 -- expressions register types at each cast and sizeof node, not ahead of lowering.
-registerExprIntroductions :: Expr -> CompileM ()
-registerExprIntroductions = registerExprIntroductionsIn False
+registerExprIntros :: Expr -> CompileM ()
+registerExprIntros = registerExprIntrosIn False
 
 -- Bootstrap diagnostics discard values, not the declarations implied by calls.
-registerDiscardedExprIntroductions :: Expr -> CompileM ()
-registerDiscardedExprIntroductions = registerExprIntroductionsIn True
+registerDiscardedExprIntros :: Expr -> CompileM ()
+registerDiscardedExprIntros = registerExprIntrosIn True
 
-registerExprIntroductionsIn :: Bool -> Expr -> CompileM ()
-registerExprIntroductionsIn unevaluated expr =
-  let registerExpr = registerExprIntroductionsIn unevaluated
-      registerType = registerTypeIntroductionsIn unevaluated
+registerExprIntrosIn :: Bool -> Expr -> CompileM ()
+registerExprIntrosIn unevaluated expr =
+  let registerExpr = registerExprIntrosIn unevaluated
+      registerType = registerTypeIntrosIn unevaluated
   in case expr of
     ECall callee args -> do
       case (unevaluated, callee) of
@@ -66,8 +66,8 @@ registerExprIntroductionsIn unevaluated expr =
     EMember base _ -> registerExpr base
     EPtrMember base _ -> registerExpr base
     EUnary _ value -> registerExpr value
-    ESizeofExpr value -> registerExprIntroductionsIn True value
-    ESizeofType ty -> registerTypeIntroductionsIn True ty
+    ESizeofExpr value -> registerExprIntrosIn True value
+    ESizeofType ty -> registerTypeIntrosIn True ty
     ECast ty value -> registerType ty >> registerExpr value
     EPostfix _ value -> registerExpr value
     EBinary _ left right -> registerExpr left >> registerExpr right
