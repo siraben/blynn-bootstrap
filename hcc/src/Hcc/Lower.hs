@@ -89,14 +89,14 @@ lowerStatementChunks bid chunks stmts defaultTerm = case stmts of
     mapM_ lowerStaticDecl decls
     lowerStatementChunks bid chunks rest defaultTerm
   SExternDecls decls:rest -> do
-    mapM_ (\(ty, name) -> registerTypeIntroductions ty >> bindScopedGlobal name name ty) decls
+    mapM_ (\(ty, name) -> registerTypeIntros ty >> bindScopedGlobal name name ty) decls
     lowerStatementChunks bid chunks rest defaultTerm
   SPrototype ty name:rest -> do
-    registerTypeIntroductions ty
+    registerTypeIntros ty
     bindScopedFunction name ty
     lowerStatementChunks bid chunks rest defaultTerm
   STypeDecl types:rest -> do
-    mapM_ registerTypeIntroductions types
+    mapM_ registerTypeIntros types
     lowerStatementChunks bid chunks rest defaultTerm
   SExpr expr:rest -> do
     exprInstrs <- lowerSideEffect expr
@@ -325,7 +325,7 @@ lowerSideEffect expr = case expr of
       GlobalBinding _ _ -> lowerCallWithBinding Nothing name binding args
       _ | name == "asm" ->
         if noOpInlineAsmArgs args then pure [] else throwC "unsupported inline assembly"
-      _ | isIgnoredSideEffectCall name -> mapM_ registerDiscardedExprIntroductions args >> pure []
+      _ | isIgnoredSideEffectCall name -> mapM_ registerDiscardedExprIntros args >> pure []
       _ -> lowerCall Nothing (EVar name) args
   ECall callee args -> lowerCall Nothing callee args
   EAssign lhs rhs ->
@@ -362,7 +362,7 @@ lowerDecls decls = do
 lowerDecl :: CType -> String -> Maybe Expr -> CompileM [Instr]
 lowerDecl declTy name initExpr = do
   let ty = completeArrayType declTy initExpr
-  registerTypeIntroductions ty
+  registerTypeIntros ty
   aggregateStorage <- isAggregateTypeM ty
   temp <- freshTemp
   bindVar name temp ty
@@ -373,7 +373,7 @@ lowerDecl declTy name initExpr = do
 lowerStaticDecl :: (CType, String, Maybe Expr) -> CompileM ()
 lowerStaticDecl (declTy, name, initExpr) = do
   let ty = completeArrayType declTy initExpr
-  registerTypeIntroductions ty
+  registerTypeIntros ty
   label <- freshDataLabel
   bindScopedGlobal name label ty
   values <- globalData ty initExpr
@@ -611,17 +611,17 @@ lowerExpr expr = case expr of
   EUnary "--" target ->
     lowerIncDec True ISub target
   ECast ty x -> do
-    registerTypeIntroductions ty
+    registerTypeIntros ty
     (a, op) <- lowerExpr x
     (coerceInstrs, coerceOp) <- coerceScalar ty op
     pure (a ++ coerceInstrs, coerceOp)
   ESizeofType ty -> do
-    registerExprIntroductions expr
+    registerExprIntros expr
     size <- typeSize ty
     temp <- freshTemp
     pure ([IConst temp size], OTemp temp)
   ESizeofExpr value -> do
-    registerExprIntroductions expr
+    registerExprIntros expr
     size <- sizeofExprSize value
     temp <- freshTemp
     pure ([IConst temp size], OTemp temp)
@@ -1846,7 +1846,7 @@ globalDataExpr ty expr = case expr of
   EFloat text -> scalarFloatData ty text
   EChar _ -> scalarConstantData ty expr
   ECast castTy value -> do
-    registerTypeIntroductions castTy
+    registerTypeIntros castTy
     address <- staticAddressInitializer value
     if address then globalDataValue ty (Just value) else scalarConstantData ty expr
   EUnary "&" value -> globalAddressExprData ty value
@@ -2013,7 +2013,7 @@ scalarData ty value = constantData ty (constantInt 4 value)
 
 scalarConstantData :: CType -> Expr -> CompileM [DataValue]
 scalarConstantData ty expr = do
-  value <- constExprTyped True True expr
+  value <- constExprTyped RegisterIntros RequireValue expr
   constantData ty value
 
 -- Integer zero has a supported floating storage representation on our
@@ -2078,10 +2078,26 @@ globalAddressData name = do
     FunctionBinding _ -> pure [DAddress ("FUNCTION_" ++ name)]
     UnknownBinding -> throwC ("unknown identifier: " ++ name)
 
+data IntroMode = RegisterIntros | PreserveBindings
+
+data ConstantDemand = RequireValue | AllowTypeOnly
+
+withIntros :: IntroMode -> CompileM () -> CompileM ()
+withIntros mode action = case mode of
+  RegisterIntros -> action
+  PreserveBindings -> pure ()
+
+-- A dead enclosing arm cannot become live again in a nested expression.
+constantArmDemand :: ConstantDemand -> Bool -> ConstantDemand
+constantArmDemand demand selected = case demand of
+  RequireValue -> if selected then RequireValue else AllowTypeOnly
+  AllowTypeOnly -> AllowTypeOnly
+
 -- Preserve target widths and signedness until the final storage conversion.
 -- Layout queries fold bounds without introducing definitions or function names.
-constExprTyped :: Bool -> Bool -> Expr -> CompileM Constant
-constExprTyped introductions live expr = case expr of
+-- An unselected arm is still visited for its type and introductions.
+constExprTyped :: IntroMode -> ConstantDemand -> Expr -> CompileM Constant
+constExprTyped intros demand expr = case expr of
   EInt text -> do
     word <- targetWordSize
     case constantLiteralChecked word False text of
@@ -2089,14 +2105,14 @@ constExprTyped introductions live expr = case expr of
       Left msg -> throwC msg
   EChar text -> pure (constantInt 4 (charValue text))
   ESizeofType ty -> do
-    if introductions then registerExprIntroductions expr else pure ()
+    withIntros intros (registerExprIntros expr)
     typeSize ty >>= sizeConstant
   ESizeofExpr value -> do
-    if introductions then registerExprIntroductions expr else pure ()
+    withIntros intros (registerExprIntros expr)
     -- sizeof never folds its operand's value (including casts and comma).
     sizeofExprSize value >>= sizeConstant
   EUnary "&" (EPtrMember (ECast (CPtr ty) (EInt "0")) field) -> do
-    if introductions then registerTypeIntroductions ty else pure ()
+    withIntros intros (registerTypeIntros ty)
     info <- memberInfo (Just (CPtr ty)) field
     sizeConstant (snd info)
   EVar name -> do
@@ -2105,40 +2121,46 @@ constExprTyped introductions live expr = case expr of
       Just value -> pure (constantInt 4 value)
       Nothing -> case builtinConstant name of
         Just value -> pure (constantInt 4 value)
-        Nothing -> if live then throwC ("unknown constant: " ++ name)
-                   else unevaluatedConstant introductions expr
+        Nothing -> case demand of
+          RequireValue -> throwC ("unknown constant: " ++ name)
+          AllowTypeOnly -> unevaluatedConstant intros expr
   ECast ty value -> do
-    if introductions then registerTypeIntroductions ty else pure ()
-    constExprTyped introductions live value >>= castConstant ty
+    withIntros intros (registerTypeIntros ty)
+    constExprTyped intros demand value >>= castConstant ty
   EUnary op value | op `elem` ["-", "+", "~", "!"] -> do
-    n <- constExprTyped introductions live value
+    n <- constExprTyped intros demand value
     pure (if op == "!" then constantInt 4 (boolToInt (not (constantTrue n)))
           else constantUnary op (constantPromote n))
   EBinary op left right -> do
-    a <- constExprTyped introductions live left
-    let rightLive = live && (if op == "&&" then constantTrue a
-                            else if op == "||" then not (constantTrue a) else True)
-    b <- constExprTyped introductions rightLive right
+    a <- constExprTyped intros demand left
+    let rightSelected = case op of
+          "&&" -> constantTrue a
+          "||" -> not (constantTrue a)
+          _ -> True
+    b <- constExprTyped intros (constantArmDemand demand rightSelected) right
     let a' = constantPromote a
         b' = constantPromote b
     case constantBinary op a' b' of
       Right value -> pure value
-      Left msg -> if live then throwC msg
-        else pure (if op == "<<" || op == ">>" then a' else fst (constantCommon a' b'))
+      Left msg -> case demand of
+        RequireValue -> throwC msg
+        AllowTypeOnly -> pure (if op == "<<" || op == ">>" then a' else fst (constantCommon a' b'))
   ECond cond yes no -> do
-    c <- constExprTyped introductions live cond
-    a <- constExprTyped introductions (live && constantTrue c) yes
-    b <- constExprTyped introductions (live && not (constantTrue c)) no
+    c <- constExprTyped intros demand cond
+    let takeYes = constantTrue c
+    a <- constExprTyped intros (constantArmDemand demand takeYes) yes
+    b <- constExprTyped intros (constantArmDemand demand (not takeYes)) no
     let (a', b') = constantCommon (constantPromote a) (constantPromote b)
-    pure (if constantTrue c then a' else b')
-  _ -> if live then throwC ("unsupported constant expression: " ++ renderExprTag expr)
-       else unevaluatedConstant introductions expr
+    pure (if takeYes then a' else b')
+  _ -> case demand of
+    RequireValue -> throwC ("unsupported constant expression: " ++ renderExprTag expr)
+    AllowTypeOnly -> unevaluatedConstant intros expr
 
 -- Dead constant-expression arms contribute their type, not a runtime value.
 -- sizeof queries exprType directly and never enters the value folder.
-unevaluatedConstant :: Bool -> Expr -> CompileM Constant
-unevaluatedConstant introductions expr = do
-  if introductions then registerExprIntroductions expr else pure ()
+unevaluatedConstant :: IntroMode -> Expr -> CompileM Constant
+unevaluatedConstant intros expr = do
+  withIntros intros (registerExprIntros expr)
   mty <- exprType expr
   ty <- requireMaybeType "unevaluated constant expression has unknown type" mty
   castConstant ty (constantInt 4 0)
@@ -2152,7 +2174,7 @@ arrayBoundSize :: Maybe Expr -> CompileM Int
 arrayBoundSize bound = case bound of
   Nothing -> pure 0
   Just expr -> do
-    value <- constExprTyped False True expr
+    value <- constExprTyped PreserveBindings RequireValue expr
     case constantToIntChecked value of
       Nothing -> throwC "array extent exceeds supported layout range"
       Just n -> if n < 0 then throwC "negative array extent" else pure n

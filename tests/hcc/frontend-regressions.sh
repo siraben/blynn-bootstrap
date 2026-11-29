@@ -213,6 +213,15 @@ return ((struct A { int n; } *)0, sizeof(struct A)) != 4;
 return (sizeof(struct A { int n; }), ((struct A *)0)->n) + 0;
 EOF
 
+# Inner branches cannot demand a value when an enclosing arm is unselected.
+cat > "$work/constant-demand.i" <<'EOF'
+int a = 1 || (1 ? (1 / 0) : 0);
+int b = 0 && (0 ? 0 : (1 / 0));
+EOF
+"$HCC1" --m1-ir -o "$work/constant-demand.hccir" "$work/constant-demand.i"
+printf '%s\n' 'int a = 0 || (1 ? (1 / 0) : 0);' > "$work/constant-demand.i"
+reject "$HCC1" 'division by zero in constant expression' "$work/constant-demand.i" -o "$work/constant-demand.hccir"
+
 cat > "$work/header with spaces.h" <<'EOF'
 #pragma once
 #ifdef HEADER_SEEN

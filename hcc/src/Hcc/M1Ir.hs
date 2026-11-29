@@ -51,19 +51,19 @@ registerTopDeclIr decl = case decl of
   Prototype ty name params -> registerFunctionDecl ty name params >> pure []
   ExternGlobals globals -> registerExternGlobals globals >> pure []
   EnumConstants constants -> mapM_ (uncurry bindConstant) constants >> pure []
-  TypeDecl types -> mapM_ registerTypeIntroductions types >> pure []
+  TypeDecl types -> mapM_ registerTypeIntros types >> pure []
 
 registerGlobal :: CType -> String -> Maybe Expr -> CompileM [DataValue]
 registerGlobal declTy name initExpr = do
   let ty = completeArrayType declTy initExpr
-  registerTypeIntroductions ty
+  registerTypeIntros ty
   bindGlobal name ty
   globalData ty initExpr
 
 registerFunctionDecl :: CType -> String -> [Param] -> CompileM ()
 registerFunctionDecl ty name params = do
-  registerTypeIntroductions ty
-  mapM_ registerTypeIntroductions (paramTypes params)
+  registerTypeIntros ty
+  mapM_ registerTypeIntros (paramTypes params)
   bindGlobal name ty
   bindFunctionType name ty params
 
