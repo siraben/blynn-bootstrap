@@ -496,7 +496,7 @@ lowerUnionInitWrites :: Operand -> [Field] -> [Expr] -> CompileM [Instr]
 lowerUnionInitWrites dst fields exprs = case exprs of
   [] -> pure []
   [expr] -> case fields of
-    Field fieldTy _:_ -> lowerAggregateElementWrite dst 0 fieldTy expr
+    Field fieldTy _:_ -> writeInitElement dst 0 fieldTy expr
     [] -> throwC "excess elements in union initializer"
   _ -> throwC "excess elements in union initializer"
 
@@ -505,7 +505,7 @@ lowerArrayInitWrites dst inner index exprs = case exprs of
   [] -> pure []
   expr:rest -> do
     elemSize <- typeSize inner
-    current <- lowerAggregateElementWrite dst (index * elemSize) inner expr
+    current <- writeInitElement dst (index * elemSize) inner expr
     tailInstrs <- lowerArrayInitWrites dst inner (index + 1) rest
     pure (current ++ tailInstrs)
 
@@ -521,25 +521,21 @@ lowerStructInitWrites dst offset fields exprs = case fields of
         align <- typeAlign fieldTy
         fieldSize <- typeSize fieldTy
         let aligned = alignUp offset align
-        current <- lowerAggregateElementWrite dst aligned fieldTy expr
+        current <- writeInitElement dst aligned fieldTy expr
         tailInstrs <- lowerStructInitWrites dst (aligned + fieldSize) fieldRest exprRest
         pure (current ++ tailInstrs)
 
-lowerAggregateElementWrite :: Operand -> Int -> CType -> Expr -> CompileM [Instr]
-lowerAggregateElementWrite dst offset fieldTy expr = do
+writeInitElement :: Operand -> Int -> CType -> Expr -> CompileM [Instr]
+writeInitElement dst offset fieldTy expr = do
   (addrInstrs, addr) <- offsetAddress dst offset
   aggregateStorage <- isAggregateTypeM fieldTy
-  valueInstrs <- lowerAggregateElementValueWrite aggregateStorage addr fieldTy expr
+  valueInstrs <- if aggregateStorage
+    then writeAggregateElement addr fieldTy expr
+    else writeScalarElement addr fieldTy expr
   pure (addrInstrs ++ valueInstrs)
 
-lowerAggregateElementValueWrite :: Bool -> Operand -> CType -> Expr -> CompileM [Instr]
-lowerAggregateElementValueWrite aggregateStorage addr fieldTy expr =
-  if aggregateStorage
-    then lowerAggregateElementAggregateWrite addr fieldTy expr
-    else lowerAggregateElementScalarWrite addr fieldTy expr
-
-lowerAggregateElementAggregateWrite :: Operand -> CType -> Expr -> CompileM [Instr]
-lowerAggregateElementAggregateWrite addr fieldTy expr = case expr of
+writeAggregateElement :: Operand -> CType -> Expr -> CompileM [Instr]
+writeAggregateElement addr fieldTy expr = case expr of
   EInitList exprs -> lowerAggregateInitList addr fieldTy exprs
   EString _ -> do
     label <- localDataItem fieldTy (Just expr)
@@ -551,10 +547,10 @@ lowerAggregateElementAggregateWrite addr fieldTy expr = case expr of
     copyInstrs <- copyObject addr op fieldTy
     pure (exprInstrs ++ copyInstrs)
 
-lowerAggregateElementScalarWrite :: Operand -> CType -> Expr -> CompileM [Instr]
-lowerAggregateElementScalarWrite addr fieldTy (EInitList [expr]) =
-  lowerAggregateElementScalarWrite addr fieldTy expr
-lowerAggregateElementScalarWrite addr fieldTy expr = do
+writeScalarElement :: Operand -> CType -> Expr -> CompileM [Instr]
+writeScalarElement addr fieldTy (EInitList [expr]) =
+  writeScalarElement addr fieldTy expr
+writeScalarElement addr fieldTy expr = do
   (exprInstrs, op) <- lowerExpr expr
   (coerceInstrs, coerceOp) <- coerceScalar fieldTy op
   store <- storeScalar fieldTy addr coerceOp
