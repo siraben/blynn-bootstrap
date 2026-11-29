@@ -44,18 +44,18 @@ preprocessFileTokens includeDirs defines path = do
       if symbolSetMember key once
         then pure (out, once, macros)
         else if depth >= 200
-          then die "hcpp: include nesting exceeds 200" >> pure (out, once, macros)
+          then die "hcpp: include nesting exceeds 200"
           else do
             source <- hccReadFile key
             normalized <- case normalizeSource source of
-              Left msg -> die (key ++ ":" ++ msg) >> pure ""
+              Left msg -> die (key ++ ":" ++ msg)
               Right text -> pure text
             expandLines key depth once macros [] out (lines normalized)
 
     expandLines key depth once macros frames out ls = case ls of
       [] ->
         if null frames then pure (out, once, macros)
-        else die ("hcpp: unterminated conditional in " ++ key) >> pure (out, once, macros)
+        else die ("hcpp: unterminated conditional in " ++ key)
       line:rest -> do
         (next, once', macros', frames') <- expandLine key depth once macros frames out line
         expandLines key depth once' macros' frames' next rest
@@ -71,11 +71,11 @@ preprocessFileTokens includeDirs defines path = do
       Directive "include" rest | ifStackActive frames -> do
         request <- requirePP (includeRequest macros rest)
         case request of
-          Nothing -> die "hcpp: invalid active #include operand" >> pure (out, once, macros, frames)
+          Nothing -> die "hcpp: invalid active #include operand"
           Just name -> do
             found <- findInclude (hccTakeDirectory key) name
             case found of
-              Nothing -> die ("hcpp: cannot find include file " ++ show name) >> pure (out, once, macros, frames)
+              Nothing -> die ("hcpp: cannot find include file " ++ show name)
               Just file -> do
                 (expanded, once', macros') <- expandFile (depth + 1) once macros out file
                 pure (expanded, once', macros', frames)
@@ -107,9 +107,7 @@ preprocessFileTokens includeDirs defines path = do
 requirePP :: Either PreprocessError a -> IO a
 requirePP result = case result of
   Right value -> pure value
-  Left (PreprocessError pos msg) -> do
-    die ("hcpp:" ++ showPos pos ++ ": " ++ msg)
-    requirePP result
+  Left (PreprocessError pos msg) -> die ("hcpp:" ++ showPos pos ++ ": " ++ msg)
 
 includeRequest :: SymbolMap Macro -> String -> Either PreprocessError (Maybe String)
 includeRequest macros text =
