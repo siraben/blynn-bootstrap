@@ -16,7 +16,7 @@ import Lexer
 import TextUtil
 import TypesToken
 
-die :: String -> IO ()
+die :: String -> IO a
 die msg = hccPutErrLine msg >> hccExitFailure
 
 -- Translation phases run once per physical input, before directive recognition.
