@@ -65,7 +65,7 @@ data CompileState = CompileState
   , csNextLabel :: Int
   , csDataPrefix :: String
   , csVars :: SymbolMap NameBinding
-  , csStructs :: SymbolMap (Bool, [Field])
+  , csStructs :: SymbolMap (AggregateKind, [Field])
   , csStructSizes :: SymbolMap Int
   , csStructMembers :: SymbolMap (SymbolMap (CType, Int))
   , csGlobals :: SymbolMap CType
@@ -197,10 +197,10 @@ bindScopedFunction name ty = do
   rejectReservedSymbol "function" name
   modifyC $ \st -> st { csVars = symbolMapInsert name (FunctionBinding (Just ty)) (csVars st) }
 
-bindStruct :: String -> Bool -> [Field] -> CompileM ()
-bindStruct name isUnion fields =
+bindStruct :: String -> AggregateKind -> [Field] -> CompileM ()
+bindStruct name kind fields =
   modifyC $ \st -> st
-    { csStructs = symbolMapInsert name (isUnion, fields) (csStructs st)
+    { csStructs = symbolMapInsert name (kind, fields) (csStructs st)
     , csStructSizes = symbolMapDelete name (csStructSizes st)
     , csStructMembers = symbolMapDelete name (csStructMembers st)
     }
@@ -285,7 +285,7 @@ lookupFunction name = getC (symbolSetMember name . csFunctions)
 lookupFunctionType :: String -> CompileM (Maybe CType)
 lookupFunctionType name = getC (symbolMapLookup name . csFunctionTypes)
 
-lookupStruct :: String -> CompileM (Maybe (Bool, [Field]))
+lookupStruct :: String -> CompileM (Maybe (AggregateKind, [Field]))
 lookupStruct name = getC (symbolMapLookup name . csStructs)
 
 lookupStructSizeCache :: String -> CompileM (Maybe Int)

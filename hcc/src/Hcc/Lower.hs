@@ -487,9 +487,10 @@ lowerAggregateInitList dst ty exprs = case ty of
   _ -> do
     aggregate <- aggregateFields ty
     case aggregate of
-      Just aggregateInfo -> case aggregateInfo of
-        (False, fields) -> lowerStructInitWrites dst 0 fields exprs
-        (True, fields) -> lowerUnionInitWrites dst fields exprs
+      Just info -> case info of
+        (kind, fields) -> case kind of
+          StructKind -> lowerStructInitWrites dst 0 fields exprs
+          UnionKind -> lowerUnionInitWrites dst fields exprs
       _ -> pure []
 
 lowerUnionInitWrites :: Operand -> [Field] -> [Expr] -> CompileM [Instr]
@@ -1443,8 +1444,8 @@ memberInfoForAggregateUncached ty field = do
   aggregate <- aggregateFields ty
   case aggregate of
     Nothing -> pure Nothing
-    Just aggregateInfo -> case aggregateInfo of
-      (isUnion, fields) -> fieldOffset 0 isUnion field 0 fields
+    Just info -> case info of
+      (kind, fields) -> fieldOffset 0 kind field 0 fields
 
 aggregateCacheName :: CType -> Maybe String
 aggregateCacheName ty = case ty of
@@ -1455,14 +1456,14 @@ aggregateCacheName ty = case ty of
   CNamed name -> Just name
   _ -> Nothing
 
-fieldOffset :: Int -> Bool -> String -> Int -> [Field] -> CompileM (Maybe (CType, Int))
-fieldOffset baseOffset isUnion field offset fields = case fields of
+fieldOffset :: Int -> AggregateKind -> String -> Int -> [Field] -> CompileM (Maybe (CType, Int))
+fieldOffset baseOffset kind field offset fields = case fields of
   [] -> pure Nothing
   item:rest -> case item of
     Field ty name -> do
       align <- typeAlign ty
       let aligned = alignUp offset align
-      let memberOffset = baseOffset + unionOffset isUnion aligned
+      let memberOffset = baseOffset + memberOffsetIn kind aligned
       if name == field
         then pure (Just (ty, memberOffset))
         else do
@@ -1470,11 +1471,12 @@ fieldOffset baseOffset isUnion field offset fields = case fields of
           nested <- anonymousMemberInfoForName memberOffset ty name field
           case nested of
             Just info -> pure (Just info)
-            Nothing -> fieldOffset baseOffset isUnion field (aligned + size) rest
+            Nothing -> fieldOffset baseOffset kind field (aligned + size) rest
 
-unionOffset :: Bool -> Int -> Int
-unionOffset isUnion aligned =
-  if isUnion then 0 else aligned
+memberOffsetIn :: AggregateKind -> Int -> Int
+memberOffsetIn kind aligned = case kind of
+  StructKind -> aligned
+  UnionKind -> 0
 
 anonymousMemberInfoForName :: Int -> CType -> String -> String -> CompileM (Maybe (CType, Int))
 anonymousMemberInfoForName offset ty name field =
@@ -1487,8 +1489,8 @@ anonymousMemberInfo baseOffset ty field = do
   aggregate <- aggregateFields ty
   case aggregate of
     Nothing -> pure Nothing
-    Just aggregateInfo -> case aggregateInfo of
-      (isUnion, fields) -> fieldOffset baseOffset isUnion field 0 fields
+    Just info -> case info of
+      (kind, fields) -> fieldOffset baseOffset kind field 0 fields
 
 loadInstr :: Temp -> CType -> Operand -> CompileM Instr
 loadInstr out ty addr = do
@@ -1679,10 +1681,10 @@ typeSize ty = case ty of
     checkedArraySize size bound
   CStruct name -> structSize name
   CUnion name -> structSize name
-  CStructNamed _ fields -> aggregateSize False fields
-  CUnionNamed _ fields -> aggregateSize True fields
-  CStructDef fields -> aggregateSize False fields
-  CUnionDef fields -> aggregateSize True fields
+  CStructNamed _ fields -> aggregateSize StructKind fields
+  CUnionNamed _ fields -> aggregateSize UnionKind fields
+  CStructDef fields -> aggregateSize StructKind fields
+  CUnionDef fields -> aggregateSize UnionKind fields
   CEnum _ -> pure 4
   CNamed name -> namedTypeSize name
 
@@ -1725,17 +1727,16 @@ structSize name = do
       aggregate <- lookupStruct name
       case aggregate of
         Nothing -> throwC ("unknown struct or union: " ++ name)
-        Just aggregateInfo -> case aggregateInfo of
-          (isUnion, fields) -> do
-            size <- aggregateSize isUnion fields
+        Just info -> case info of
+          (kind, fields) -> do
+            size <- aggregateSize kind fields
             cacheStructSize name size
             pure size
 
-aggregateSize :: Bool -> [Field] -> CompileM Int
-aggregateSize isUnion fields =
-  if isUnion
-    then aggregateUnionSize fields
-    else aggregateStructSize fields
+aggregateSize :: AggregateKind -> [Field] -> CompileM Int
+aggregateSize kind fields = case kind of
+  StructKind -> aggregateStructSize fields
+  UnionKind -> aggregateUnionSize fields
 
 aggregateStructSize :: [Field] -> CompileM Int
 aggregateStructSize fields = do
@@ -1856,9 +1857,10 @@ globalAggregateInitData :: CType -> [Expr] -> CompileM [DataValue]
 globalAggregateInitData ty exprs = do
   aggregate <- aggregateFields ty
   case aggregate of
-    Just aggregateInfo -> case aggregateInfo of
-      (False, fields) -> globalStructData fields exprs
-      (True, fields) -> globalUnionData fields exprs
+    Just info -> case info of
+      (kind, fields) -> case kind of
+        StructKind -> globalStructData fields exprs
+        UnionKind -> globalUnionData fields exprs
     Nothing -> case exprs of
       [] -> zeroDataForType ty
       _ -> throwC "excess elements in scalar initializer"

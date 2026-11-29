@@ -31,10 +31,10 @@ registerTypeIntrosIn unevaluated ty = case ty of
     mapM_ (registerTypeIntrosIn unevaluated) params
   CStructNamed name fields -> do
     registerFieldIntrosIn unevaluated fields
-    bindStruct name False fields
+    bindStruct name StructKind fields
   CUnionNamed name fields -> do
     registerFieldIntrosIn unevaluated fields
-    bindStruct name True fields
+    bindStruct name UnionKind fields
   CStructDef fields ->
     registerFieldIntrosIn unevaluated fields
   CUnionDef fields ->

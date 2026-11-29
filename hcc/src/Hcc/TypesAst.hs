@@ -3,6 +3,7 @@ module TypesAst
   , TopDecl(..)
   , Param(..)
   , Field(..)
+  , AggregateKind(..)
   , CType(..)
   , ForInit(..)
   , Stmt(..)
@@ -27,6 +28,8 @@ data TopDecl
 data Param = Param CType String
 
 data Field = Field CType String
+
+data AggregateKind = StructKind | UnionKind
 
 data CType
   = CVoid
