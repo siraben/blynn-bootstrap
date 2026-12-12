@@ -15,6 +15,7 @@ module CompileM
   , addDataItem
   , bindVar
   , bindScopedGlobal
+  , bindScopedFunction
   , bindStruct
   , bindGlobal
   , bindConstant
@@ -41,7 +42,9 @@ module CompileM
   , withFunctionScope
   , withVarScope
   , withLoopTargets
-  , withBreakTarget
+  , withSwitch
+  , currentSwitchType
+  , addSwitchLabel
   , currentBreakTarget
   , currentContinueTarget
   , labelBlock
@@ -62,7 +65,7 @@ data CompileState = CompileState
   , csNextLabel :: Int
   , csDataPrefix :: String
   , csVars :: SymbolMap NameBinding
-  , csStructs :: SymbolMap (Bool, [Field])
+  , csStructs :: SymbolMap (AggregateKind, [Field])
   , csStructSizes :: SymbolMap Int
   , csStructMembers :: SymbolMap (SymbolMap (CType, Int))
   , csGlobals :: SymbolMap CType
@@ -73,6 +76,7 @@ data CompileState = CompileState
   , csDataItems :: [DataItem]
   , csBreakTargets :: [BlockId]
   , csContinueTargets :: [BlockId]
+  , csSwitch :: Maybe (CType, [(Maybe ([Instr], Operand), BlockId)])
   , csTargetBits :: Int
   , csCurrentFunction :: Maybe String
   }
@@ -129,6 +133,7 @@ initialCompileState = CompileState
   , csDataItems = []
   , csBreakTargets = []
   , csContinueTargets = []
+  , csSwitch = Nothing
   , csTargetBits = 64
   , csCurrentFunction = Nothing
   }
@@ -187,10 +192,15 @@ bindScopedGlobal name label ty = do
   rejectReservedSymbol "global" name
   modifyC $ \st -> st { csVars = symbolMapInsert name (GlobalBinding label ty) (csVars st) }
 
-bindStruct :: String -> Bool -> [Field] -> CompileM ()
-bindStruct name isUnion fields =
+bindScopedFunction :: String -> CType -> CompileM ()
+bindScopedFunction name ty = do
+  rejectReservedSymbol "function" name
+  modifyC $ \st -> st { csVars = symbolMapInsert name (FunctionBinding (Just ty)) (csVars st) }
+
+bindStruct :: String -> AggregateKind -> [Field] -> CompileM ()
+bindStruct name kind fields =
   modifyC $ \st -> st
-    { csStructs = symbolMapInsert name (isUnion, fields) (csStructs st)
+    { csStructs = symbolMapInsert name (kind, fields) (csStructs st)
     , csStructSizes = symbolMapDelete name (csStructSizes st)
     , csStructMembers = symbolMapDelete name (csStructMembers st)
     }
@@ -275,7 +285,7 @@ lookupFunction name = getC (symbolSetMember name . csFunctions)
 lookupFunctionType :: String -> CompileM (Maybe CType)
 lookupFunctionType name = getC (symbolMapLookup name . csFunctionTypes)
 
-lookupStruct :: String -> CompileM (Maybe (Bool, [Field]))
+lookupStruct :: String -> CompileM (Maybe (AggregateKind, [Field]))
 lookupStruct name = getC (symbolMapLookup name . csStructs)
 
 lookupStructSizeCache :: String -> CompileM (Maybe Int)
@@ -361,11 +371,24 @@ withLoopTargets breakTarget continueTarget action = CompileM $ \st ->
       , csContinueTargets = csContinueTargets st
       })
 
-withBreakTarget :: BlockId -> CompileM a -> CompileM a
-withBreakTarget breakTarget action = CompileM $ \st ->
-  case unCompileM action st { csBreakTargets = breakTarget : csBreakTargets st } of
+withSwitch :: CType -> BlockId -> CompileM a -> CompileM (a, [(Maybe ([Instr], Operand), BlockId)])
+withSwitch ty breakTarget action = CompileM $ \st ->
+  case unCompileM action st { csBreakTargets = breakTarget : csBreakTargets st, csSwitch = Just (ty, []) } of
     StepErr err -> StepErr err
-    StepOk x st' -> StepOk x (st' { csBreakTargets = csBreakTargets st })
+    StepOk x st' ->
+      let labels = maybe [] (reverse . snd) (csSwitch st')
+      in StepOk (x, labels) (st' { csBreakTargets = csBreakTargets st, csSwitch = csSwitch st })
+
+currentSwitchType :: CompileM CType
+currentSwitchType = do
+  current <- getC csSwitch
+  case current of
+    Nothing -> throwC "case or default outside switch"
+    Just (ty, _) -> pure ty
+
+addSwitchLabel :: Maybe ([Instr], Operand) -> BlockId -> CompileM ()
+addSwitchLabel value bid = modifyC $ \st ->
+  st { csSwitch = fmap (\(ty, labels) -> (ty, (value, bid):labels)) (csSwitch st) }
 
 currentBreakTarget :: CompileM (Maybe BlockId)
 currentBreakTarget = getC (listHead . csBreakTargets)

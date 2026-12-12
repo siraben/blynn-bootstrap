@@ -13,7 +13,6 @@ import LowerBuiltins
 import LowerRegisters
 import Literal
 import LowerLiterals
-import LowerSwitchHelpers
 import TypesLower
 import LowerTypeInfo
 
@@ -36,7 +35,12 @@ lowerParams index params = case params of
     temp <- freshTemp
     bindVar name temp ty
     instrs <- lowerParams (index + 1) rest
-    pure (IParam temp index:instrs)
+    -- Capture all incoming registers before emitting any conversions.
+    case ty of
+      CBool -> do
+        (convert, value) <- coerceBool (OTemp temp)
+        pure (IParam temp index : instrs ++ convert ++ [ICopy temp value])
+      _ -> pure (IParam temp index:instrs)
 
 defaultReturnTerm :: CompileM Terminator
 defaultReturnTerm = do
@@ -85,10 +89,14 @@ lowerStatementChunks bid chunks stmts defaultTerm = case stmts of
     mapM_ lowerStaticDecl decls
     lowerStatementChunks bid chunks rest defaultTerm
   SExternDecls decls:rest -> do
-    mapM_ (\(ty, name) -> registerTypeIntroductions ty >> bindScopedGlobal name name ty) decls
+    mapM_ (\(ty, name) -> registerTypeIntros ty >> bindScopedGlobal name name ty) decls
+    lowerStatementChunks bid chunks rest defaultTerm
+  SPrototype ty name:rest -> do
+    registerTypeIntros ty
+    bindScopedFunction name ty
     lowerStatementChunks bid chunks rest defaultTerm
   STypeDecl types:rest -> do
-    mapM_ registerTypeIntroductions types
+    mapM_ registerTypeIntros types
     lowerStatementChunks bid chunks rest defaultTerm
   SExpr expr:rest -> do
     exprInstrs <- lowerSideEffect expr
@@ -121,11 +129,27 @@ lowerStatementChunks bid chunks stmts defaultTerm = case stmts of
     pure (loopBlocks ++ restBlocks)
   SSwitch value body:rest -> do
     (valueInstrs, valueOp) <- lowerExpr value
+    switchTy <- promotedExprType value
+    (convertInstrs, convertedValue) <- coerceScalar switchTy valueOp
     dispatchId <- freshBlock
     restId <- freshBlock
-    switchBlocks <- withVarScope (lowerSwitch dispatchId restId valueOp body)
+    switchBlocks <- withVarScope (lowerSwitch dispatchId restId switchTy convertedValue body)
     restBlocks <- lowerStatementsFrom restId [] rest defaultTerm
-    pure (BasicBlock bid (instrs ++ valueInstrs) (TJump dispatchId) : switchBlocks ++ restBlocks)
+    pure (BasicBlock bid (instrs ++ valueInstrs ++ convertInstrs) (TJump dispatchId) : switchBlocks ++ restBlocks)
+  SCase value:rest -> do
+    switchTy <- currentSwitchType
+    (valueInstrs, valueOp) <- lowerExpr value
+    (convertInstrs, convertedValue) <- coerceScalar switchTy valueOp
+    target <- freshBlock
+    addSwitchLabel (Just (valueInstrs ++ convertInstrs, convertedValue)) target
+    blocks <- lowerStatementsFrom target [] rest defaultTerm
+    pure (BasicBlock bid instrs (TJump target) : blocks)
+  SDefault:rest -> do
+    _ <- currentSwitchType
+    target <- freshBlock
+    addSwitchLabel Nothing target
+    blocks <- lowerStatementsFrom target [] rest defaultTerm
+    pure (BasicBlock bid instrs (TJump target) : blocks)
   SGoto name:rest -> do
     target <- labelBlock name
     tailBlocks <- lowerUnreachableLabels rest defaultTerm
@@ -157,7 +181,6 @@ lowerStatementChunks bid chunks stmts defaultTerm = case stmts of
     target <- requireContinueTarget
     tailBlocks <- lowerUnreachableLabels rest defaultTerm
     pure (BasicBlock bid instrs (TJump target) : tailBlocks)
-  stmt:_ -> throwC ("unsupported statement in lowering: " ++ renderStmtTag stmt)
   where
     instrs = concat (reverse chunks)
 
@@ -255,40 +278,29 @@ requireContinueTarget = do
     Just bid -> pure bid
     Nothing -> throwC "continue outside loop"
 
-lowerSwitch :: BlockId -> BlockId -> Operand -> [Stmt] -> CompileM [BasicBlock]
-lowerSwitch dispatchId restId valueOp body = case body of
-  [SBlock stmts] -> withVarScope (lowerSwitchBody dispatchId restId valueOp stmts)
-  _ -> lowerSwitchBody dispatchId restId valueOp body
+lowerSwitch :: BlockId -> BlockId -> CType -> Operand -> [Stmt] -> CompileM [BasicBlock]
+lowerSwitch dispatchId restId switchTy valueOp body = do
+  -- The body entry has no edge from dispatch. Only a case, default, or
+  -- explicit goto may enter it; lexical fallthrough is lowered normally.
+  bodyId <- freshBlock
+  (bodyBlocks, labels) <- withSwitch switchTy restId (lowerStatementsFrom bodyId [] body (TJump restId))
+  let split = splitSwitchLabels labels
+  defaultTarget <- case snd split of
+    [] -> pure restId
+    [target] -> pure target
+    _ -> throwC "multiple default labels in switch"
+  dispatchBlocks <- lowerSwitchDispatch dispatchId valueOp defaultTarget (fst split)
+  pure (dispatchBlocks ++ bodyBlocks)
 
-lowerSwitchBody :: BlockId -> BlockId -> Operand -> [Stmt] -> CompileM [BasicBlock]
-lowerSwitchBody dispatchId restId valueOp bodyStmts = do
-  let clauses = collectSwitchClauses bodyStmts
-  clauseIds <- freshBlocks (length clauses)
-  let clausePairs = zip clauses clauseIds
-  let defaultTarget = switchDefaultTarget restId clausePairs
-  let prefixTarget = case clauseIds of
-        [] -> restId
-        first:_ -> first
-  prefixBlocks <- withBreakTarget restId (lowerSwitchPrefix (switchPrefixStatements bodyStmts) prefixTarget)
-  (loweredCases, bodyBlocks) <- withBreakTarget restId (lowerSwitchClauses restId clausePairs)
-  dispatchBlocks <- lowerSwitchDispatch dispatchId valueOp defaultTarget loweredCases
-  pure (dispatchBlocks ++ prefixBlocks ++ bodyBlocks)
+splitSwitchLabels :: [(Maybe ([Instr], Operand), BlockId)] -> ([([Instr], Operand, BlockId)], [BlockId])
+splitSwitchLabels = splitSwitchLabelsInto [] []
 
-switchPrefixStatements :: [Stmt] -> [Stmt]
-switchPrefixStatements stmts = case stmts of
-  [] -> []
-  SCase _: _ -> []
-  SDefault: _ -> []
-  stmt:rest -> stmt : switchPrefixStatements rest
-
--- Dispatch skips this prefix, but gotos can enter it and declarations remain
--- in scope for the clauses. Its fallthrough is the first clause, not dispatch.
-lowerSwitchPrefix :: [Stmt] -> BlockId -> CompileM [BasicBlock]
-lowerSwitchPrefix stmts target = case stmts of
-  [] -> pure []
-  _ -> do
-    bid <- freshBlock
-    lowerStatementsFrom bid [] stmts (TJump target)
+splitSwitchLabelsInto :: [([Instr], Operand, BlockId)] -> [BlockId] -> [(Maybe ([Instr], Operand), BlockId)] -> ([([Instr], Operand, BlockId)], [BlockId])
+splitSwitchLabelsInto checks fallback remaining = case remaining of
+  [] -> (reverse checks, reverse fallback)
+  entry:rest -> case fst entry of
+    Nothing -> splitSwitchLabelsInto checks (snd entry:fallback) rest
+    Just lowered -> splitSwitchLabelsInto ((fst lowered, snd lowered, snd entry):checks) fallback rest
 
 lowerSwitchDispatch :: BlockId -> Operand -> BlockId -> [([Instr], Operand, BlockId)] -> CompileM [BasicBlock]
 lowerSwitchDispatch bid valueOp defaultTarget switchCasePairs = case switchCasePairs of
@@ -304,36 +316,18 @@ lowerSwitchDispatch bid valueOp defaultTarget switchCasePairs = case switchCaseP
         restBlocks <- lowerSwitchDispatch nextId valueOp defaultTarget tailCases
         pure (block:restBlocks)
 
-lowerSwitchClauses :: BlockId -> [(SwitchClause, BlockId)] -> CompileM ([([Instr], Operand, BlockId)], [BasicBlock])
-lowerSwitchClauses restId clauses = case clauses of
-  [] -> pure ([], [])
-  pair:rest -> case pair of
-    (SwitchClause label body, bid) -> do
-      loweredCases <- case label of
-        Nothing -> pure []
-        Just expr -> do
-          (caseInstrs, caseOp) <- lowerExpr expr
-          pure [(caseInstrs, caseOp, bid)]
-      let fallthrough = case rest of
-            [] -> restId
-            (_, nextId):_ -> nextId
-      bodyBlocks <- lowerStatementsFrom bid [] body (TJump fallthrough)
-      (restCases, restBlocks) <- lowerSwitchClauses restId rest
-      pure (loweredCases ++ restCases, bodyBlocks ++ restBlocks)
-
 lowerSideEffect :: Expr -> CompileM [Instr]
 lowerSideEffect expr = case expr of
   ECall (EVar name) args -> do
     binding <- resolveName name
     case binding of
-      LocalBinding _ _ -> lowerIndirectCallInstrs Nothing (EVar name) args
-      GlobalBinding _ _ -> lowerIndirectCallInstrs Nothing (EVar name) args
+      LocalBinding _ _ -> lowerCallWithBinding Nothing name binding args
+      GlobalBinding _ _ -> lowerCallWithBinding Nothing name binding args
       _ | name == "asm" ->
         if noOpInlineAsmArgs args then pure [] else throwC "unsupported inline assembly"
-      _ | isIgnoredSideEffectCall name -> mapM_ registerDiscardedExprIntroductions args >> pure []
-      _ -> resolveCallee name >> lowerDirectSideEffect name args
-  ECall callee args -> do
-    lowerIndirectCallInstrs Nothing callee args
+      _ | isIgnoredSideEffectCall name -> mapM_ registerDiscardedExprIntros args >> pure []
+      _ -> lowerCall Nothing (EVar name) args
+  ECall callee args -> lowerCall Nothing callee args
   EAssign lhs rhs ->
     lowerResultInstrs (lowerAssignment lhs rhs)
   ECompoundAssign op lhs rhs ->
@@ -360,11 +354,6 @@ lowerIncDecSideEffect :: BinOp -> Expr -> CompileM [Instr]
 lowerIncDecSideEffect op target =
   lowerResultInstrs (lowerIncDec True op target)
 
-lowerDirectSideEffect :: String -> [Expr] -> CompileM [Instr]
-lowerDirectSideEffect name args = do
-  (argInstrs, argOps) <- lowerCallArgs args
-  pure (argInstrs ++ [ICall Nothing name argOps])
-
 lowerDecls :: [(CType, String, Maybe Expr)] -> CompileM [Instr]
 lowerDecls decls = do
   lowered <- mapM (\(ty, name, initExpr) -> lowerDecl ty name initExpr) decls
@@ -373,7 +362,7 @@ lowerDecls decls = do
 lowerDecl :: CType -> String -> Maybe Expr -> CompileM [Instr]
 lowerDecl declTy name initExpr = do
   let ty = completeArrayType declTy initExpr
-  registerTypeIntroductions ty
+  registerTypeIntros ty
   aggregateStorage <- isAggregateTypeM ty
   temp <- freshTemp
   bindVar name temp ty
@@ -384,7 +373,7 @@ lowerDecl declTy name initExpr = do
 lowerStaticDecl :: (CType, String, Maybe Expr) -> CompileM ()
 lowerStaticDecl (declTy, name, initExpr) = do
   let ty = completeArrayType declTy initExpr
-  registerTypeIntroductions ty
+  registerTypeIntros ty
   label <- freshDataLabel
   bindScopedGlobal name label ty
   values <- globalData ty initExpr
@@ -498,16 +487,17 @@ lowerAggregateInitList dst ty exprs = case ty of
   _ -> do
     aggregate <- aggregateFields ty
     case aggregate of
-      Just aggregateInfo -> case aggregateInfo of
-        (False, fields) -> lowerStructInitWrites dst 0 fields exprs
-        (True, fields) -> lowerUnionInitWrites dst fields exprs
+      Just info -> case info of
+        (kind, fields) -> case kind of
+          StructKind -> lowerStructInitWrites dst 0 fields exprs
+          UnionKind -> lowerUnionInitWrites dst fields exprs
       _ -> pure []
 
 lowerUnionInitWrites :: Operand -> [Field] -> [Expr] -> CompileM [Instr]
 lowerUnionInitWrites dst fields exprs = case exprs of
   [] -> pure []
   [expr] -> case fields of
-    Field fieldTy _:_ -> lowerAggregateElementWrite dst 0 fieldTy expr
+    Field fieldTy _:_ -> writeInitElement dst 0 fieldTy expr
     [] -> throwC "excess elements in union initializer"
   _ -> throwC "excess elements in union initializer"
 
@@ -516,7 +506,7 @@ lowerArrayInitWrites dst inner index exprs = case exprs of
   [] -> pure []
   expr:rest -> do
     elemSize <- typeSize inner
-    current <- lowerAggregateElementWrite dst (index * elemSize) inner expr
+    current <- writeInitElement dst (index * elemSize) inner expr
     tailInstrs <- lowerArrayInitWrites dst inner (index + 1) rest
     pure (current ++ tailInstrs)
 
@@ -532,25 +522,21 @@ lowerStructInitWrites dst offset fields exprs = case fields of
         align <- typeAlign fieldTy
         fieldSize <- typeSize fieldTy
         let aligned = alignUp offset align
-        current <- lowerAggregateElementWrite dst aligned fieldTy expr
+        current <- writeInitElement dst aligned fieldTy expr
         tailInstrs <- lowerStructInitWrites dst (aligned + fieldSize) fieldRest exprRest
         pure (current ++ tailInstrs)
 
-lowerAggregateElementWrite :: Operand -> Int -> CType -> Expr -> CompileM [Instr]
-lowerAggregateElementWrite dst offset fieldTy expr = do
+writeInitElement :: Operand -> Int -> CType -> Expr -> CompileM [Instr]
+writeInitElement dst offset fieldTy expr = do
   (addrInstrs, addr) <- offsetAddress dst offset
   aggregateStorage <- isAggregateTypeM fieldTy
-  valueInstrs <- lowerAggregateElementValueWrite aggregateStorage addr fieldTy expr
+  valueInstrs <- if aggregateStorage
+    then writeAggregateElement addr fieldTy expr
+    else writeScalarElement addr fieldTy expr
   pure (addrInstrs ++ valueInstrs)
 
-lowerAggregateElementValueWrite :: Bool -> Operand -> CType -> Expr -> CompileM [Instr]
-lowerAggregateElementValueWrite aggregateStorage addr fieldTy expr =
-  if aggregateStorage
-    then lowerAggregateElementAggregateWrite addr fieldTy expr
-    else lowerAggregateElementScalarWrite addr fieldTy expr
-
-lowerAggregateElementAggregateWrite :: Operand -> CType -> Expr -> CompileM [Instr]
-lowerAggregateElementAggregateWrite addr fieldTy expr = case expr of
+writeAggregateElement :: Operand -> CType -> Expr -> CompileM [Instr]
+writeAggregateElement addr fieldTy expr = case expr of
   EInitList exprs -> lowerAggregateInitList addr fieldTy exprs
   EString _ -> do
     label <- localDataItem fieldTy (Just expr)
@@ -562,10 +548,10 @@ lowerAggregateElementAggregateWrite addr fieldTy expr = case expr of
     copyInstrs <- copyObject addr op fieldTy
     pure (exprInstrs ++ copyInstrs)
 
-lowerAggregateElementScalarWrite :: Operand -> CType -> Expr -> CompileM [Instr]
-lowerAggregateElementScalarWrite addr fieldTy (EInitList [expr]) =
-  lowerAggregateElementScalarWrite addr fieldTy expr
-lowerAggregateElementScalarWrite addr fieldTy expr = do
+writeScalarElement :: Operand -> CType -> Expr -> CompileM [Instr]
+writeScalarElement addr fieldTy (EInitList [expr]) =
+  writeScalarElement addr fieldTy expr
+writeScalarElement addr fieldTy expr = do
   (exprInstrs, op) <- lowerExpr expr
   (coerceInstrs, coerceOp) <- coerceScalar fieldTy op
   store <- storeScalar fieldTy addr coerceOp
@@ -622,17 +608,17 @@ lowerExpr expr = case expr of
   EUnary "--" target ->
     lowerIncDec True ISub target
   ECast ty x -> do
-    registerTypeIntroductions ty
+    registerTypeIntros ty
     (a, op) <- lowerExpr x
     (coerceInstrs, coerceOp) <- coerceScalar ty op
     pure (a ++ coerceInstrs, coerceOp)
   ESizeofType ty -> do
-    registerExprIntroductions expr
+    registerExprIntros expr
     size <- typeSize ty
     temp <- freshTemp
     pure ([IConst temp size], OTemp temp)
   ESizeofExpr value -> do
-    registerExprIntroductions expr
+    registerExprIntros expr
     size <- sizeofExprSize value
     temp <- freshTemp
     pure ([IConst temp size], OTemp temp)
@@ -666,13 +652,10 @@ lowerExpr expr = case expr of
     readLValueExpr expr
   EMember _ _ ->
     readLValueExpr expr
-  ECall (EVar name) args -> do
-    direct <- isFunctionBinding <$> resolveCallee name
-    if direct
-      then lowerDirectCallExpr name args
-      else lowerIndirectCall (EVar name) args
   ECall callee args -> do
-    lowerIndirectCall callee args
+    out <- freshTemp
+    instrs <- lowerCall (Just out) callee args
+    pure (instrs, OTemp out)
   EAssign lhs rhs ->
     lowerAssignment lhs rhs
   ECompoundAssign op lhs rhs ->
@@ -745,48 +728,77 @@ lowerComparisonExpr op a b = do
   out <- freshTemp
   pure (instrs ++ [IBin out iop ao bo], OTemp out)
 
-lowerDirectCallExpr :: String -> [Expr] -> CompileM ([Instr], Operand)
-lowerDirectCallExpr name args = do
-  (argInstrs, argOps) <- lowerCallArgs args
-  out <- freshTemp
-  pure (argInstrs ++ [ICall (Just out) name argOps], OTemp out)
+data CallTarget = DirectCall String | IndirectCall Operand
 
-lowerCallArgs :: [Expr] -> CompileM ([Instr], [Operand])
-lowerCallArgs args = do
-  lowered <- mapM lowerCallArg args
+lowerCall :: Maybe Temp -> Expr -> [Expr] -> CompileM [Instr]
+lowerCall result callee args = case callee of
+  EVar name -> resolveCallee name >>= \binding -> lowerCallWithBinding result name binding args
+  _ -> lowerComputedCall result callee args
+
+lowerCallWithBinding :: Maybe Temp -> String -> NameBinding -> [Expr] -> CompileM [Instr]
+lowerCallWithBinding result name binding args = case binding of
+  FunctionBinding ty -> emitTypedCall result (DirectCall name) ty args
+  _ -> lowerComputedCall result (EVar name) args
+
+lowerComputedCall :: Maybe Temp -> Expr -> [Expr] -> CompileM [Instr]
+lowerComputedCall result callee args = do
+  (setup, ptr) <- lowerExpr callee
+  ty <- exprType callee
+  call <- emitTypedCall result (IndirectCall ptr) ty args
+  pure (setup ++ call)
+
+emitTypedCall :: Maybe Temp -> CallTarget -> Maybe CType -> [Expr] -> CompileM [Instr]
+emitTypedCall result target ty args = do
+  let signature = ty >>= functionSignature
+  let fixed = maybe [] snd signature
+  (argInstrs, argOps) <- lowerCallArgs fixed args
+  let call = case target of
+        DirectCall name -> ICall result name argOps
+        IndirectCall ptr -> ICallIndirect result ptr argOps
+  converted <- case (result, signature) of
+    (Just out, Just (ret, _)) -> do
+      (instrs, op) <- coerceScalar ret (OTemp out)
+      pure (if null instrs then [] else instrs ++ [ICopy out op])
+    _ -> pure []
+  pure (argInstrs ++ [call] ++ converted)
+
+-- Extra arguments still follow the bootstrap convention for variadic and
+-- unprototyped calls. Only a known fixed prefix supplies conversions.
+lowerCallArgs :: [CType] -> [Expr] -> CompileM ([Instr], [Operand])
+lowerCallArgs fixed args = do
+  lowered <- go fixed args
   pure (concatMap fst lowered, map snd lowered)
+  where
+    go tys exprs = case exprs of
+      [] -> pure []
+      arg:rest -> case tys of
+        [] -> mapM (lowerCallArg Nothing) exprs
+        ty:more -> do
+          lowered <- lowerCallArg (Just ty) arg
+          remaining <- go more rest
+          pure (lowered:remaining)
 
 -- The internal convention passes aggregate addresses, not platform ABI
 -- aggregate registers/stack slots. Snapshot each struct/union argument as
 -- it is evaluated: the callee may mutate this copy, never the source object.
 -- Arrays still decay to pointers and must not be copied.
-lowerCallArg :: Expr -> CompileM ([Instr], Operand)
-lowerCallArg expr = do
-  (instrs, op) <- lowerExpr expr
+lowerCallArg :: Maybe CType -> Expr -> CompileM ([Instr], Operand)
+lowerCallArg param expr = do
+  (instrs, raw) <- lowerExpr expr
+  (coercions, op) <- coerceMaybeScalar param raw
+  let setup = instrs ++ coercions
   mty <- exprType expr
   case mty of
-    Nothing -> pure (instrs, op)
+    Nothing -> pure (setup, op)
     Just ty -> do
       aggregate <- aggregateFields ty
       case aggregate of
-        Nothing -> pure (instrs, op)
+        Nothing -> pure (setup, op)
         Just _ -> do
           size <- typeSize ty
           temp <- freshTemp
           copies <- copyObject (OTemp temp) op ty
-          pure (instrs ++ [IAlloca temp size] ++ copies, OTemp temp)
-
-lowerIndirectCallInstrs :: Maybe Temp -> Expr -> [Expr] -> CompileM [Instr]
-lowerIndirectCallInstrs result callee args = do
-  (calleeInstrs, calleeOp) <- lowerExpr callee
-  (argInstrs, argOps) <- lowerCallArgs args
-  pure (calleeInstrs ++ argInstrs ++ [ICallIndirect result calleeOp argOps])
-
-lowerIndirectCall :: Expr -> [Expr] -> CompileM ([Instr], Operand)
-lowerIndirectCall callee args = do
-  out <- freshTemp
-  instrs <- lowerIndirectCallInstrs (Just out) callee args
-  pure (instrs, OTemp out)
+          pure (setup ++ [IAlloca temp size] ++ copies, OTemp temp)
 
 lowerShortCircuit :: Bool -> Expr -> Expr -> CompileM ([Instr], Operand)
 lowerShortCircuit isAnd left right = do
@@ -992,6 +1004,8 @@ readLValue lvalue = case lvalue of
     coerceScalar ty (OTemp temp)
   LAddress addr ty -> case ty of
     CArray _ _ -> pure ([], addr)
+    -- Dereferencing a function pointer designates the function, not data at its address.
+    CFunc _ _ -> pure ([], addr)
     _ -> do
       aggregateStorage <- isAggregateTypeM ty
       if aggregateStorage
@@ -1029,9 +1043,8 @@ coerceScalar :: CType -> Operand -> CompileM ([Instr], Operand)
 coerceScalar ty op = case ty of
   CBool -> coerceBool op
   CFloat -> coerceScalar CInt op
-  _ -> do
-    integer <- isIntegerTypeM ty
-    if not integer
+  _ ->
+    if not (isIntegerType ty)
       then pure ([], op)
       else do
         size <- typeSize ty
@@ -1275,6 +1288,7 @@ exprType expr = case expr of
     binding <- resolveName name
     pure (case binding of
       UnknownBinding | isFunctionNameMacro name -> Just (CPtr CChar)
+      UnknownBinding -> fmap (const CInt) (builtinConstant name)
       _ -> bindingType binding)
   ECast ty _ -> pure (Just ty)
   EUnary "+" value -> do
@@ -1353,10 +1367,8 @@ conditionalType yes no = do
   yesTy <- exprType yes
   noTy <- exprType no
   case (yesTy, noTy) of
-    (Just a, Just b) -> do
-      ai <- isIntegerTypeM a
-      bi <- isIntegerTypeM b
-      if (ai || isFloatingType a) && (bi || isFloatingType b)
+    (Just a, Just b) ->
+      if (isIntegerType a || isFloatingType a) && (isIntegerType b || isFloatingType b)
         then do
           ty <- arithmeticTypeFromOperands yes yesTy no noTy
           pure (Just ty)
@@ -1376,9 +1388,12 @@ promoteMaybeIntegerType mty = case mty of
     pure (Just promoted)
 
 functionResultType :: CType -> Maybe CType
-functionResultType ty = case ty of
-  CFunc ret _ -> Just ret
-  CPtr inner -> functionResultType inner
+functionResultType ty = fst <$> functionSignature ty
+
+functionSignature :: CType -> Maybe (CType, [CType])
+functionSignature ty = case ty of
+  CFunc ret params -> Just (ret, params)
+  CPtr inner -> functionSignature inner
   _ -> Nothing
 
 isFunctionNameMacro :: String -> Bool
@@ -1429,8 +1444,8 @@ memberInfoForAggregateUncached ty field = do
   aggregate <- aggregateFields ty
   case aggregate of
     Nothing -> pure Nothing
-    Just aggregateInfo -> case aggregateInfo of
-      (isUnion, fields) -> fieldOffset 0 isUnion field 0 fields
+    Just info -> case info of
+      (kind, fields) -> fieldOffset 0 kind field 0 fields
 
 aggregateCacheName :: CType -> Maybe String
 aggregateCacheName ty = case ty of
@@ -1441,14 +1456,14 @@ aggregateCacheName ty = case ty of
   CNamed name -> Just name
   _ -> Nothing
 
-fieldOffset :: Int -> Bool -> String -> Int -> [Field] -> CompileM (Maybe (CType, Int))
-fieldOffset baseOffset isUnion field offset fields = case fields of
+fieldOffset :: Int -> AggregateKind -> String -> Int -> [Field] -> CompileM (Maybe (CType, Int))
+fieldOffset baseOffset kind field offset fields = case fields of
   [] -> pure Nothing
   item:rest -> case item of
     Field ty name -> do
       align <- typeAlign ty
       let aligned = alignUp offset align
-      let memberOffset = baseOffset + unionOffset isUnion aligned
+      let memberOffset = baseOffset + memberOffsetIn kind aligned
       if name == field
         then pure (Just (ty, memberOffset))
         else do
@@ -1456,11 +1471,12 @@ fieldOffset baseOffset isUnion field offset fields = case fields of
           nested <- anonymousMemberInfoForName memberOffset ty name field
           case nested of
             Just info -> pure (Just info)
-            Nothing -> fieldOffset baseOffset isUnion field (aligned + size) rest
+            Nothing -> fieldOffset baseOffset kind field (aligned + size) rest
 
-unionOffset :: Bool -> Int -> Int
-unionOffset isUnion aligned =
-  if isUnion then 0 else aligned
+memberOffsetIn :: AggregateKind -> Int -> Int
+memberOffsetIn kind aligned = case kind of
+  StructKind -> aligned
+  UnionKind -> 0
 
 anonymousMemberInfoForName :: Int -> CType -> String -> String -> CompileM (Maybe (CType, Int))
 anonymousMemberInfoForName offset ty name field =
@@ -1473,8 +1489,8 @@ anonymousMemberInfo baseOffset ty field = do
   aggregate <- aggregateFields ty
   case aggregate of
     Nothing -> pure Nothing
-    Just aggregateInfo -> case aggregateInfo of
-      (isUnion, fields) -> fieldOffset baseOffset isUnion field 0 fields
+    Just info -> case info of
+      (kind, fields) -> fieldOffset baseOffset kind field 0 fields
 
 loadInstr :: Temp -> CType -> Operand -> CompileM Instr
 loadInstr out ty addr = do
@@ -1488,38 +1504,9 @@ loadInstr out ty addr = do
         then (if signed then ILoadS32 else ILoad32) out addr
         else ILoad64 out addr)
 
-isSignedIntegerType :: CType -> Bool
-isSignedIntegerType ty = case ty of
-  CChar -> True
-  CShort -> True
-  CInt -> True
-  CLong -> True
-  CLongLong -> True
-  CEnum _ -> True
-  CNamed name -> isSignedNamedInteger name
-  _ -> False
-
-isIntegerTypeM :: CType -> CompileM Bool
-isIntegerTypeM ty = case ty of
-  CChar -> pure True
-  CShort -> pure True
-  CUnsignedChar -> pure True
-  CUnsignedShort -> pure True
-  CInt -> pure True
-  CUnsigned -> pure True
-  CLong -> pure True
-  CUnsignedLong -> pure True
-  CLongLong -> pure True
-  CUnsignedLongLong -> pure True
-  CBool -> pure True
-  CEnum _ -> pure True
-  CNamed name -> pure (isNamedInteger name)
-  _ -> pure False
-
 promoteIntegerType :: CType -> CompileM CType
-promoteIntegerType ty = do
-  integer <- isIntegerTypeM ty
-  if not integer
+promoteIntegerType ty =
+  if not (isIntegerType ty)
     then pure ty
     else do
       size <- typeSize ty
@@ -1562,13 +1549,6 @@ usualArithmeticTypes leftTy0 rightTy0 =
                   then pure signedTy
                   else pure (correspondingUnsigned signedTy)
 
-isFloatingType :: CType -> Bool
-isFloatingType ty = case ty of
-  CFloat -> True
-  CDouble -> True
-  CLongDouble -> True
-  _ -> False
-
 usualFloatingType :: CType -> CType -> CType
 usualFloatingType leftTy rightTy
   | isLongDoubleType leftTy || isLongDoubleType rightTy = CLongDouble
@@ -1586,9 +1566,8 @@ isDoubleType ty = case ty of
   _ -> False
 
 canonicalIntegerType :: CType -> CompileM CType
-canonicalIntegerType ty = do
-  integer <- isIntegerTypeM ty
-  if not integer
+canonicalIntegerType ty =
+  if not (isIntegerType ty)
     then pure ty
     else case ty of
       CInt -> pure ty
@@ -1702,10 +1681,10 @@ typeSize ty = case ty of
     checkedArraySize size bound
   CStruct name -> structSize name
   CUnion name -> structSize name
-  CStructNamed _ fields -> aggregateSize False fields
-  CUnionNamed _ fields -> aggregateSize True fields
-  CStructDef fields -> aggregateSize False fields
-  CUnionDef fields -> aggregateSize True fields
+  CStructNamed _ fields -> aggregateSize StructKind fields
+  CUnionNamed _ fields -> aggregateSize UnionKind fields
+  CStructDef fields -> aggregateSize StructKind fields
+  CUnionDef fields -> aggregateSize UnionKind fields
   CEnum _ -> pure 4
   CNamed name -> namedTypeSize name
 
@@ -1748,17 +1727,16 @@ structSize name = do
       aggregate <- lookupStruct name
       case aggregate of
         Nothing -> throwC ("unknown struct or union: " ++ name)
-        Just aggregateInfo -> case aggregateInfo of
-          (isUnion, fields) -> do
-            size <- aggregateSize isUnion fields
+        Just info -> case info of
+          (kind, fields) -> do
+            size <- aggregateSize kind fields
             cacheStructSize name size
             pure size
 
-aggregateSize :: Bool -> [Field] -> CompileM Int
-aggregateSize isUnion fields =
-  if isUnion
-    then aggregateUnionSize fields
-    else aggregateStructSize fields
+aggregateSize :: AggregateKind -> [Field] -> CompileM Int
+aggregateSize kind fields = case kind of
+  StructKind -> aggregateStructSize fields
+  UnionKind -> aggregateUnionSize fields
 
 aggregateStructSize :: [Field] -> CompileM Int
 aggregateStructSize fields = do
@@ -1825,7 +1803,7 @@ globalDataExpr ty expr = case expr of
   EFloat text -> scalarFloatData ty text
   EChar _ -> scalarConstantData ty expr
   ECast castTy value -> do
-    registerTypeIntroductions castTy
+    registerTypeIntros castTy
     address <- staticAddressInitializer value
     if address then globalDataValue ty (Just value) else scalarConstantData ty expr
   EUnary "&" value -> globalAddressExprData ty value
@@ -1879,9 +1857,10 @@ globalAggregateInitData :: CType -> [Expr] -> CompileM [DataValue]
 globalAggregateInitData ty exprs = do
   aggregate <- aggregateFields ty
   case aggregate of
-    Just aggregateInfo -> case aggregateInfo of
-      (False, fields) -> globalStructData fields exprs
-      (True, fields) -> globalUnionData fields exprs
+    Just info -> case info of
+      (kind, fields) -> case kind of
+        StructKind -> globalStructData fields exprs
+        UnionKind -> globalUnionData fields exprs
     Nothing -> case exprs of
       [] -> zeroDataForType ty
       _ -> throwC "excess elements in scalar initializer"
@@ -1992,7 +1971,7 @@ scalarData ty value = constantData ty (constantInt 4 value)
 
 scalarConstantData :: CType -> Expr -> CompileM [DataValue]
 scalarConstantData ty expr = do
-  value <- constExprTyped True True expr
+  value <- constExprTyped RegisterIntros RequireValue expr
   constantData ty value
 
 -- Integer zero has a supported floating storage representation on our
@@ -2010,9 +1989,8 @@ constantData ty value =
 castConstant :: CType -> Constant -> CompileM Constant
 castConstant ty value = case ty of
   CBool -> pure (constantInt 1 (boolToInt (constantTrue value)))
-  _ -> do
-    integer <- isIntegerTypeM ty
-    if integer || isPointerType ty
+  _ ->
+    if isIntegerType ty || isPointerType ty
       then do
         size <- typeSize ty
         pure (constantConvert size (isUnsignedType ty || isPointerType ty) value)
@@ -2057,10 +2035,26 @@ globalAddressData name = do
     FunctionBinding _ -> pure [DAddress ("FUNCTION_" ++ name)]
     UnknownBinding -> throwC ("unknown identifier: " ++ name)
 
+data IntroMode = RegisterIntros | PreserveBindings
+
+data ConstantDemand = RequireValue | AllowTypeOnly
+
+withIntros :: IntroMode -> CompileM () -> CompileM ()
+withIntros mode action = case mode of
+  RegisterIntros -> action
+  PreserveBindings -> pure ()
+
+-- A dead enclosing arm cannot become live again in a nested expression.
+constantArmDemand :: ConstantDemand -> Bool -> ConstantDemand
+constantArmDemand demand selected = case demand of
+  RequireValue -> if selected then RequireValue else AllowTypeOnly
+  AllowTypeOnly -> AllowTypeOnly
+
 -- Preserve target widths and signedness until the final storage conversion.
 -- Layout queries fold bounds without introducing definitions or function names.
-constExprTyped :: Bool -> Bool -> Expr -> CompileM Constant
-constExprTyped introductions live expr = case expr of
+-- An unselected arm is still visited for its type and introductions.
+constExprTyped :: IntroMode -> ConstantDemand -> Expr -> CompileM Constant
+constExprTyped intros demand expr = case expr of
   EInt text -> do
     word <- targetWordSize
     case constantLiteralChecked word False text of
@@ -2068,14 +2062,14 @@ constExprTyped introductions live expr = case expr of
       Left msg -> throwC msg
   EChar text -> pure (constantInt 4 (charValue text))
   ESizeofType ty -> do
-    if introductions then registerExprIntroductions expr else pure ()
+    withIntros intros (registerExprIntros expr)
     typeSize ty >>= sizeConstant
   ESizeofExpr value -> do
-    if introductions then registerExprIntroductions expr else pure ()
+    withIntros intros (registerExprIntros expr)
     -- sizeof never folds its operand's value (including casts and comma).
     sizeofExprSize value >>= sizeConstant
   EUnary "&" (EPtrMember (ECast (CPtr ty) (EInt "0")) field) -> do
-    if introductions then registerTypeIntroductions ty else pure ()
+    withIntros intros (registerTypeIntros ty)
     info <- memberInfo (Just (CPtr ty)) field
     sizeConstant (snd info)
   EVar name -> do
@@ -2084,40 +2078,46 @@ constExprTyped introductions live expr = case expr of
       Just value -> pure (constantInt 4 value)
       Nothing -> case builtinConstant name of
         Just value -> pure (constantInt 4 value)
-        Nothing -> if live then throwC ("unknown constant: " ++ name)
-                   else unevaluatedConstant introductions expr
+        Nothing -> case demand of
+          RequireValue -> throwC ("unknown constant: " ++ name)
+          AllowTypeOnly -> unevaluatedConstant intros expr
   ECast ty value -> do
-    if introductions then registerTypeIntroductions ty else pure ()
-    constExprTyped introductions live value >>= castConstant ty
+    withIntros intros (registerTypeIntros ty)
+    constExprTyped intros demand value >>= castConstant ty
   EUnary op value | op `elem` ["-", "+", "~", "!"] -> do
-    n <- constExprTyped introductions live value
+    n <- constExprTyped intros demand value
     pure (if op == "!" then constantInt 4 (boolToInt (not (constantTrue n)))
           else constantUnary op (constantPromote n))
   EBinary op left right -> do
-    a <- constExprTyped introductions live left
-    let rightLive = live && (if op == "&&" then constantTrue a
-                            else if op == "||" then not (constantTrue a) else True)
-    b <- constExprTyped introductions rightLive right
+    a <- constExprTyped intros demand left
+    let rightSelected = case op of
+          "&&" -> constantTrue a
+          "||" -> not (constantTrue a)
+          _ -> True
+    b <- constExprTyped intros (constantArmDemand demand rightSelected) right
     let a' = constantPromote a
         b' = constantPromote b
     case constantBinary op a' b' of
       Right value -> pure value
-      Left msg -> if live then throwC msg
-        else pure (if op == "<<" || op == ">>" then a' else fst (constantCommon a' b'))
+      Left msg -> case demand of
+        RequireValue -> throwC msg
+        AllowTypeOnly -> pure (if op == "<<" || op == ">>" then a' else fst (constantCommon a' b'))
   ECond cond yes no -> do
-    c <- constExprTyped introductions live cond
-    a <- constExprTyped introductions (live && constantTrue c) yes
-    b <- constExprTyped introductions (live && not (constantTrue c)) no
+    c <- constExprTyped intros demand cond
+    let takeYes = constantTrue c
+    a <- constExprTyped intros (constantArmDemand demand takeYes) yes
+    b <- constExprTyped intros (constantArmDemand demand (not takeYes)) no
     let (a', b') = constantCommon (constantPromote a) (constantPromote b)
-    pure (if constantTrue c then a' else b')
-  _ -> if live then throwC ("unsupported constant expression: " ++ renderExprTag expr)
-       else unevaluatedConstant introductions expr
+    pure (if takeYes then a' else b')
+  _ -> case demand of
+    RequireValue -> throwC ("unsupported constant expression: " ++ renderExprTag expr)
+    AllowTypeOnly -> unevaluatedConstant intros expr
 
 -- Dead constant-expression arms contribute their type, not a runtime value.
 -- sizeof queries exprType directly and never enters the value folder.
-unevaluatedConstant :: Bool -> Expr -> CompileM Constant
-unevaluatedConstant introductions expr = do
-  if introductions then registerExprIntroductions expr else pure ()
+unevaluatedConstant :: IntroMode -> Expr -> CompileM Constant
+unevaluatedConstant intros expr = do
+  withIntros intros (registerExprIntros expr)
   mty <- exprType expr
   ty <- requireMaybeType "unevaluated constant expression has unknown type" mty
   castConstant ty (constantInt 4 0)
@@ -2131,7 +2131,7 @@ arrayBoundSize :: Maybe Expr -> CompileM Int
 arrayBoundSize bound = case bound of
   Nothing -> pure 0
   Just expr -> do
-    value <- constExprTyped False True expr
+    value <- constExprTyped PreserveBindings RequireValue expr
     case constantToIntChecked value of
       Nothing -> throwC "array extent exceeds supported layout range"
       Just n -> if n < 0 then throwC "negative array extent" else pure n
@@ -2168,16 +2168,3 @@ comparisonOp op ty = case op of
   ">" -> if isUnsignedType ty then IUGt else IGt
   ">=" -> if isUnsignedType ty then IUGe else IGe
   _ -> IEq
-
-isUnsignedType :: CType -> Bool
-isUnsignedType ty = case ty of
-  CUnsigned -> True
-  CUnsignedChar -> True
-  CUnsignedShort -> True
-  CUnsignedLong -> True
-  CUnsignedLongLong -> True
-  CBool -> True
-  CPtr _ -> True
-  CArray _ _ -> True
-  CNamed name -> isNamedInteger name && not (isSignedNamedInteger name)
-  _ -> False

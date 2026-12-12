@@ -1,13 +1,10 @@
 module Preprocessor
   ( PreprocessError(..)
-  , preprocess
   , Macro
   , defineMacro
   , transitionDirective
   , expandTokens
   , expandOperandText
-  , evalEligibleIf
-  , elifEligible
   ) where
 
 import Base
@@ -48,40 +45,8 @@ data MacroStep = KeepToken | Rescan [PPToken] Bool
 -- Removing them early can both lose separation and paste an unrelated token.
 data MacroPiece = TokenPiece PPToken | EmptyPiece Bool
 
-preprocess :: [Token] -> Either PreprocessError [Token]
-preprocess toks = go symbolMapEmpty [] (sourceFromTokens toks) [] where
-  go macros frames rest acc = case rest of
-    [] ->
-      if null frames
-      then Right (reverse acc)
-      else Left (PreprocessError (SrcPos 1 1) "unterminated conditional directive")
-    PPToken _ _ (Token sp (TokDirective text)):xs -> handleDirective macros frames sp text xs acc
-    tok@(PPToken _ _ plain):xs ->
-      if ifStackActive frames then do
-        step <- expandMacro macros tok xs
-        case step of
-          KeepToken -> go macros frames xs (plain:acc)
-          Rescan source _ -> go macros frames source acc
-      else go macros frames xs acc
-
-  handleDirective macros frames sp text xs acc = do
-    let directive = parseDirective text
-    transition <- transitionDirective macros frames sp directive
-    case transition of
-      Just (macros', frames') -> go macros' frames' xs acc
-      Nothing -> case directive of
-        Directive "include" _ | ifStackActive frames ->
-          Left (PreprocessError (spanStart sp) "unresolved active #include")
-        Directive "" _ -> go macros frames xs acc
-        Directive name _ | ("#" ++ name) `elem` ignoredDirectives -> go macros frames xs acc
-        Directive name _ | all isDigitChar name -> go macros frames xs acc
-        Directive name _ ->
-          if ifStackActive frames
-          then Left (PreprocessError (spanStart sp) ("unsupported directive: #" ++ name))
-          else go macros frames xs acc
-
--- Both passes replay macro/conditional state. Include IO and token emission
--- remain adapter responsibilities; even inactive ifdef operands are validated.
+-- The include walk owns traversal; this is the state transition for macro
+-- and conditional directives. Even inactive ifdef operands are validated.
 transitionDirective :: Macros -> [IfFrame] -> Span -> Directive -> Either PreprocessError (Maybe (Macros, [IfFrame]))
 transitionDirective macros frames sp directive =
   let active = ifStackActive frames
@@ -124,9 +89,6 @@ elifEligible frames = case frames of
 evalEligibleIf :: Bool -> Macros -> String -> Either PreprocessError Bool
 evalEligibleIf eligible macros text =
   if eligible then evalIf macros text else Right False
-
-ignoredDirectives :: [String]
-ignoredDirectives = ["#line", "#pragma"]
 
 defineMacro :: Macros -> Span -> String -> Either PreprocessError Macros
 defineMacro macros sp text = do
@@ -184,7 +146,7 @@ splitCommas = go 0 [] [] where
     c:xs -> go depth (c:current) acc xs
 
 lexReplacement :: Span -> String -> Either PreprocessError [Token]
-lexReplacement sp text = case lexMacroBody (dropSpaces text) of
+lexReplacement sp text = case lexC (dropSpaces text) of
   Left (LexError _ msg) -> Left (PreprocessError (spanStart sp) msg)
   Right toks -> Right toks
 
@@ -193,13 +155,15 @@ expandMacro macros tok rest = case tok of
   PPToken hidden space (Token sp (TokIdent name))
     | not (name `elem` hidden), Just macro <- symbolMapLookup name macros ->
         case macro of
-          ObjectMacro _ body ->
-            rescanReplacement space (Expansion (map (hideToken (name:hidden)) (leadingSpace space (replacementTokens sp body))) False) rest
+          ObjectMacro _ body -> do
+            Expansion replaced trailing <- substituteMacroBody Nothing symbolMapEmpty (leadingSpace space (replacementTokens sp body))
+            rescanReplacement space (Expansion (map (hideToken (name:hidden)) replaced) trailing) rest
           FunctionMacro _ params variadic body -> case rest of
             PPToken _ _ (Token _ (TokPunct "(")):afterOpen -> do
               (args, commas, closeHidden, rest') <- collectInvocationArgs sp afterOpen
               bound <- bindMacroArgs macros sp params variadic args commas
-              Expansion replaced trailing <- substituteMacroBody sp bound (leadingSpace space (replacementTokens sp body))
+              let omitted = if length args == length params then variadic else Nothing
+              Expansion replaced trailing <- substituteMacroBody omitted bound (leadingSpace space (replacementTokens sp body))
               -- The closing parenthesis may come from a different expansion.
               -- Only names hidden at both ends constrain the replacement.
               let inherited = name : intersect hidden closeHidden
@@ -273,8 +237,8 @@ joinVariadicArgs args commas = case args of
     comma:more -> comma : joinVariadicArgs rest more
     [] -> []
 
-substituteMacroBody :: Span -> MacroArgs -> [PPToken] -> Either PreprocessError Expansion
-substituteMacroBody _ args body = go body [] where
+substituteMacroBody :: Maybe String -> MacroArgs -> [PPToken] -> Either PreprocessError Expansion
+substituteMacroBody omitted args body = go body [] where
   go rest acc = case rest of
     [] -> Right (removePlacemarkers (reverse acc))
     PPToken _ space (Token _ (TokPunct "#")):PPToken _ _ (Token argSp (TokIdent name)):xs
@@ -295,7 +259,9 @@ substituteMacroBody _ args body = go body [] where
   pasteWithPrevious pasteSp previous xs before = do
     (next, rest') <- nextPasteOperand xs
     case (previous, next) of
-      ([TokenPiece (PPToken _ space (Token _ (TokPunct ",")))], [EmptyPiece _]) -> go rest' (EmptyPiece space:before)
+      -- GNU comma elision applies only when this variadic argument was omitted.
+      ([TokenPiece (PPToken _ space (Token _ (TokPunct ",")))], [EmptyPiece _])
+        | omittedOperand xs -> go rest' (EmptyPiece space:before)
       ([comma@(TokenPiece (PPToken _ _ (Token _ (TokPunct ","))))], _) -> go rest' (reverse next ++ comma:before)
       (_, []) -> go rest' (reverse previous ++ before)
       ([], _) -> go rest' (reverse next ++ before)
@@ -304,6 +270,10 @@ substituteMacroBody _ args body = go body [] where
           pasted <- pastePieces pasteSp prev n
           go rest' (reverse ns ++ pasted:prefix ++ before)
         [] -> go rest' (reverse next ++ before)
+
+  omittedOperand xs = case xs of
+    PPToken _ _ (Token _ (TokIdent name)):_ -> Just name == omitted
+    _ -> False
 
   nextPasteOperand xs = case xs of
     PPToken _ space (Token _ (TokIdent name)):rest

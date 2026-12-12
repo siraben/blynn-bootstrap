@@ -39,6 +39,24 @@ done
 printf '#else\n' > "$work/unmatched.c"
 reject "$HCPP" '#else without #if' "$work/unmatched.c"
 
+# Keep tokens buffered across a header with no directives, and apply a
+# header's macro changes only to tokens that follow the corresponding directive.
+printf '(\n  4\n)\n' > "$work/argument.h"
+cat > "$work/include-stream.c" <<'EOF'
+#define APPLY(x) ((x) + BASE)
+int before = APPLY
+#include "argument.h"
+;
+#undef BASE
+#define BASE 7
+int after = APPLY(
+  5
+);
+EOF
+"$HCPP" -DBASE=3 "$work/include-stream.c" > "$work/include-stream.i"
+tr -d ' \n' < "$work/include-stream.i" > "$work/include-stream.flat"
+grep -Fxq 'intbefore=((4)+3);intafter=((5)+7);' "$work/include-stream.flat"
+
 printf '#include 42\n' > "$work/include.c"
 reject "$HCPP" 'invalid active #include operand' "$work/include.c"
 printf '#include "recursive.h"\n' > "$work/recursive.h"
@@ -142,6 +160,19 @@ return (sizeof(exit(0)), 0) / ((exit, 0));
 return sizeof((exit, exit(0)));
 EOF
 
+# The fixed prototype converts arguments for direct/discarded and indirect/value calls.
+cat > "$work/typed-calls.i" <<'EOF'
+int f(_Bool x);
+int main(void) {
+  int (*pointer)(_Bool) = f;
+  f(256);
+  return (*pointer)(256);
+}
+EOF
+"$HCC1" --m1-ir -o "$work/typed-calls.hccir" "$work/typed-calls.i"
+grep -Eq '^19 - f 1 I1$' "$work/typed-calls.hccir"
+grep -Eq '^20 [0-9]+ T[0-9]+ 1 I1$' "$work/typed-calls.hccir"
+
 # Neither later sizeof boundaries nor speculative type queries predeclare calls.
 while IFS= read -r body; do
   printf 'int main(void) { %s }\n' "$body" > "$work/order.i"
@@ -181,6 +212,15 @@ switch (0) { case 0: sizeof(struct A { int n; }); break; case sizeof(struct A): 
 return ((struct A { int n; } *)0, sizeof(struct A)) != 4;
 return (sizeof(struct A { int n; }), ((struct A *)0)->n) + 0;
 EOF
+
+# Inner branches cannot demand a value when an enclosing arm is unselected.
+cat > "$work/constant-demand.i" <<'EOF'
+int a = 1 || (1 ? (1 / 0) : 0);
+int b = 0 && (0 ? 0 : (1 / 0));
+EOF
+"$HCC1" --m1-ir -o "$work/constant-demand.hccir" "$work/constant-demand.i"
+printf '%s\n' 'int a = 0 || (1 ? (1 / 0) : 0);' > "$work/constant-demand.i"
+reject "$HCC1" 'division by zero in constant expression' "$work/constant-demand.i" -o "$work/constant-demand.hccir"
 
 cat > "$work/header with spaces.h" <<'EOF'
 #pragma once
@@ -237,6 +277,26 @@ grep -F '"a\\b"' "$work/splice.i" >/dev/null
 # Removing a long comment must retain the following token's column.
 printf 'int x; /* comment */ @\n' > "$work/column.c"
 reject "$HCC1" ':1:22: unexpected character: @' "$work/column.c"
+
+# A block comment cannot terminate a preprocessing directive.
+cat > "$work/comment-if.c" <<'EOF'
+#if 0 /* explanation
+*/ || 1
+int selected_branch;
+#else
+int wrong_branch;
+#endif
+EOF
+"$HCPP" "$work/comment-if.c" > "$work/comment-if.i"
+grep -q 'selected_branch' "$work/comment-if.i"
+if grep -q 'wrong_branch' "$work/comment-if.i"; then exit 1; fi
+
+cat > "$work/object-paste.c" <<'EOF'
+#define N 1 ## 2
+int n = N;
+EOF
+"$HCPP" "$work/object-paste.c" > "$work/object-paste.i"
+grep -Eq 'int n *= *12 *;' "$work/object-paste.i"
 
 # Inactive ordinary text need not form valid tokens.
 printf '#if 0\nit'"'"'s @ "open\n#endif\nint y;\n' > "$work/skipped.c"

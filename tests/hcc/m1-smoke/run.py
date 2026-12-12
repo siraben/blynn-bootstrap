@@ -9,6 +9,7 @@ CASES = [
     ("short-circuit", 42),
     ("local-aggregate", 3),
     ("scoped-typedef-enum", 0),
+    ("scoped-bindings", 0),
     ("bootstrap-qsort-pointer", 0),
     ("wide-integer-types", 0),
     ("address-written-scalar", 0),
@@ -25,6 +26,9 @@ CASES = [
     ("aggregate-registration", 0),
     ("bootstrap-aliases", 0),
     ("integer-correctness", 0),
+    ("switch-conversions", 0),
+    ("nested-switch-labels", 0),
+    ("bool-parameter", 0),
     ("aggregate-correctness", 0),
     ("preprocessor-correctness", 0),
     ("lower-local-context", 0),
@@ -109,6 +113,8 @@ def main():
     work_dir.mkdir(parents=True, exist_ok=True)
     # The i386 backend does not implement the 64-bit store this case needs.
     cases = CASES + ([("long-double-store", 0)] if args.target != "i386" else [])
+    if args.target == "aarch64":
+        cases += [("aarch64-large-frame-indirect", 0)]
     log(f"running {len(cases)} cases for {args.target}")
     for name, expected in cases:
         src = examples_dir / f"{name}.c"

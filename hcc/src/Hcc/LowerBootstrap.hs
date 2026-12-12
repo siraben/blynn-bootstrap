@@ -6,12 +6,14 @@ import Base
 import TypesAst
 import CompileM
 
+-- Use (>>) explicitly: Blynn needs Base for sequencing, but GHC counts
+-- the import as unused if sequencing is written with do notation alone.
 registerBuiltinStructs :: CompileM ()
-registerBuiltinStructs = do
-  bindStruct "tm" False tmFields
-  bindStruct "timeval" False timevalFields
-  bindStruct "__IO_FILE" False fileStructFields
-  bindStruct "FILE" False fileStructFields
+registerBuiltinStructs =
+  bindStruct "tm" StructKind tmFields >>
+  bindStruct "timeval" StructKind timevalFields >>
+  bindStruct "__IO_FILE" StructKind fileStructFields >>
+  bindStruct "FILE" StructKind fileStructFields
 
 tmFields :: [Field]
 tmFields =

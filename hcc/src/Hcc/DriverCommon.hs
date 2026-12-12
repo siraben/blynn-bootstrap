@@ -6,7 +6,6 @@ module DriverCommon
   , lexNormalizedSource
   , dataLabelPrefix
   , driverArgs
-  , renderDefines
   , replaceExt
   , showPos
   ) where
@@ -17,7 +16,7 @@ import Lexer
 import TextUtil
 import TypesToken
 
-die :: String -> IO ()
+die :: String -> IO a
 die msg = hccPutErrLine msg >> hccExitFailure
 
 -- Translation phases run once per physical input, before directive recognition.
@@ -60,7 +59,7 @@ normalizeSource source = normal [] (spliceContinuations source)
   blockComment start out text = case text of
     [] -> Left (showPos (posAfter start) ++ ": unterminated block comment")
     '*':'/':rest -> normal (' ':' ':out) rest
-    '\n':rest -> blockComment start ('\n':out) rest
+    -- A block comment is whitespace even across physical lines.
     _:rest -> blockComment start (' ':out) rest
   quoted quote out text = case text of
     [] -> Right (reverse out)
@@ -156,19 +155,6 @@ unescapeDefineValue :: String -> String
 unescapeDefineValue [] = []
 unescapeDefineValue ('\\':'"':rest) = '"' : unescapeDefineValue rest
 unescapeDefineValue (c:rest) = c : unescapeDefineValue rest
-
-renderDefines :: [(String, String)] -> String
-renderDefines defs = go defs ""
-  where
-    go rest = case rest of
-      [] -> id
-      (name, value):rest' ->
-        ("#define "++)
-        . (name++)
-        . (' ':)
-        . (value++)
-        . ('\n':)
-        . go rest'
 
 replaceExt :: String -> String -> String
 -- Like a compiler's -c default, write in the working directory, not beside
