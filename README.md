@@ -37,6 +37,34 @@ Debug alternatives are separate targets:
 
 These are useful for testing but are not seed-only compiler paths.
 
+## CCC alternative frontend
+
+CCC is a C frontend written in a small ML dialect. M2 builds its bytecode
+VM and seed interpreter; a staged ML compiler ladder builds `ccpp` and
+`ccc1`. CCC emits textual HCCIR for the same `hcc-m1` backend as HCC.
+The default TinyCC and GCC targets use Blynn/HCC.
+
+```sh
+nix build .#ccc.asHcc .#tests.ccc.check
+nix build .#ccc.tinyccM1 .#ccc.tinycc
+nix build .#tests.ccc.selfhost  # portable TinyCC script on amd64
+```
+
+`tests.ccc.check` runs the full HCC executable smoke suite with CCC on
+the native target and checks HCCIR targets and word sizes for amd64,
+i386, AArch64 and RISC-V64.
+`ccc.chain` builds the same stages with host-compiled seeds. For quick
+native iteration, build the frontends directly with `ocamlopt`:
+
+```sh
+nix shell --inputs-from . nixpkgs#ocaml nixpkgs#gcc -c sh scripts/ccc-native.sh
+ccc/build/native/bin/hcpp tests/hcc/m1-smoke/examples/preprocessor-correctness.c
+```
+
+See the [staged ML bootstrap](ccc/stages/README.md),
+[lambda compiler and seed](ccc/docs/lambda-ladder.md), and
+[CCC porting notes](ccc/cc/PORTING.md) for the dialect and handoff contracts.
+
 ## Downstream overlay
 
 `nixpkgsArgs.default` selects the stage0/M2 bootstrap compiler and libc for
@@ -189,6 +217,7 @@ changes separate from behavioral changes.
 ## Layout
 
 - `hcc/`: compiler, runtime, and target support sources.
+- `ccc/`: alternative frontend, staged ML compilers, bytecode VM, and tests.
 - `scripts/`: portable stages and benchmark drivers.
 - `nix/` and `flake.nix`: derivations and package graph.
 - `patches/`: upstream source changes and patch series.
