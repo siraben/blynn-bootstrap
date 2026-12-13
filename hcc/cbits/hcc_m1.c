@@ -837,6 +837,15 @@ static void free_function(Function *fn) {
 }
 #endif
 
+static int parse_target(const char *name) {
+  if (strcmp(name, "amd64") == 0 || strcmp(name, "x86_64") == 0) return TARGET_AMD64;
+  if (strcmp(name, "i386") == 0 || strcmp(name, "x86") == 0) return TARGET_I386;
+  if (strcmp(name, "aarch64") == 0 || strcmp(name, "arm64") == 0) return TARGET_AARCH64;
+  if (strcmp(name, "riscv64") == 0) return TARGET_RISCV64;
+  die("unknown target");
+  return 0;
+}
+
 static void translate_ir_module(Input *file, FILE *out, char *line) {
   Function fn;
   emit_header(out);
@@ -851,6 +860,8 @@ static void translate_ir_module(Input *file, FILE *out, char *line) {
       parse_ir_function(file, line, &fn);
       emit_function(out, &fn);
       free_function(&fn);
+    } else if (str_prefix_n(line, "T ", 2)) {
+      if (parse_target(line + 2) != target_arch) die("HCCIR target does not match --target");
     } else if (line[0] != 0)
       die("unexpected IR top-level line");
 #if defined(__M2__)
@@ -2540,16 +2551,7 @@ int main(int argc, char **argv) {
   char *line;
   int argi;
   if (argc == 5 && strcmp(argv[1], "--target") == 0) {
-    if (strcmp(argv[2], "amd64") == 0 || strcmp(argv[2], "x86_64") == 0)
-      target_arch = TARGET_AMD64;
-    else if (strcmp(argv[2], "i386") == 0 || strcmp(argv[2], "x86") == 0)
-      target_arch = TARGET_I386;
-    else if (strcmp(argv[2], "aarch64") == 0 || strcmp(argv[2], "arm64") == 0)
-      target_arch = TARGET_AARCH64;
-    else if (strcmp(argv[2], "riscv64") == 0)
-      target_arch = TARGET_RISCV64;
-    else
-      die("unknown target");
+    target_arch = parse_target(argv[2]);
     argi = 3;
   } else {
     argi = 1;
