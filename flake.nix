@@ -762,7 +762,7 @@
           m2.precisely.m2 = tinyccM1FromHcc "tinycc-m1-hcc-m2-precisely-m2" hccBy.m2.precisely.m2;
         };
 
-        tinyccPortableSelfhost = assert system == "x86_64-linux"; pkgs.runCommand "tinycc-portable-selfhost" {
+        tinyccPortableSelfhost = frontend: assert system == "x86_64-linux"; pkgs.runCommand "tinycc-portable-selfhost" {
           nativeBuildInputs = [ minimalBootstrap.stage0-posix.mescc-tools pkgs.patch ];
         } ''
           cp -R ${tinyccBy.m2.precisely.m2.src} source
@@ -770,7 +770,7 @@
           patch -d source -p1 < ${./patches/upstreams/tinycc-mescc-source.patch}
           BOOTSTRAP_LIB=${./scripts/lib/bootstrap.sh} \
           TINYCC_DIR="$PWD/source" \
-          HCC_BIN_DIR=${hccBy.m2.precisely.m2} \
+          HCC_BIN_DIR=${frontend} \
           MES_LIBC_DIR=${mesLibcSrc} \
           M2LIBC_PATH=${m2libcSrc} \
           HCC_SUPPORT_DIR=${./hcc/support} \
@@ -1026,6 +1026,19 @@
         hcc-mescc-tests = hccMesccTestsFor "hcc-mescc-tests" hccBy.m2.precisely.m2 "amd64";
         hcc-mescc-tests-native = hccMesccTestsFor "hcc-mescc-tests-host-ghc-native" hccBy.host.ghc.native nativeM1Target;
 
+        cccChain = pkgs.callPackage ./nix/ccc-chain.nix {
+          inherit minimalBootstrap;
+          hostSeeds = true;
+        };
+
+        cccAsHcc = pkgs.callPackage ./nix/ccc-chain.nix {
+          inherit minimalBootstrap;
+          stdenv = pkgs.stdenvNoCC;
+        };
+
+        tinyccBootCcc = tinyccFromHcc "tinycc-boot-ccc-m2" cccAsHcc;
+        tinyccM1Ccc = tinyccM1FromHcc "tinycc-m1-ccc-m2" cccAsHcc;
+
         precisely-dialect-tests = pkgs.callPackage ./nix/precisely-dialect-tests.nix {
           stdenv = pkgs.stdenv;
           precisely = preciselyGhcDebug;
@@ -1045,6 +1058,13 @@
           precisely = preciselyBy;
 
           m2.mesoplanet.gcc = m2MesoplanetGcc;
+
+          ccc = {
+            chain = cccChain;
+            asHcc = cccAsHcc;
+            tinycc = tinyccBootCcc;
+            tinyccM1 = tinyccM1Ccc;
+          };
 
           hcc = hccBy // {
             profile.host.ghc.native = hccProfileHostGhcNative;
@@ -1072,6 +1092,24 @@
           inherit trustRoots;
 
           tests = {
+            ccc.check = pkgs.runCommand "ccc-check" {
+              nativeBuildInputs = [ cccAsHcc ];
+              smoke = hccM1SmokeFor "ccc-m1-smoke" cccAsHcc nativeM1Target;
+            } ''
+              echo 'long value;' > input.i
+              for target in amd64 aarch64 riscv64 i386; do
+                hcc1 --from-hcpp --target "$target" --m1-ir -o "$target.ir" input.i
+                grep -qx "T $target" "$target.ir"
+                size=8
+                if [ "$target" = i386 ]; then size=4; fi
+                grep -qx "z $size" "$target.ir"
+                hcc-m1 --target "$target" "$target.ir" "$target.M1"
+              done
+              if hcc-m1 --target amd64 i386.ir wrong.M1 2>err; then exit 1; fi
+              grep -q 'HCCIR target does not match' err
+              ln -s "$smoke" "$out"
+            '';
+            ccc.selfhost = tinyccPortableSelfhost cccAsHcc;
             smoke.m1 = hcc-m1-smoke;
             smoke.m1-i386 = hcc-m1-smoke-i386;
             smoke.m1-aarch64 = hcc-m1-smoke-aarch64;
@@ -1082,7 +1120,7 @@
             host.ghc.native.smoke.m1-riscv64 = hcc-m1-smoke-native-riscv64;
             mescc = hcc-mescc-tests;
             host.ghc.native.mescc = hcc-mescc-tests-native;
-            portable.tinycc-selfhost = tinyccPortableSelfhost;
+            portable.tinycc-selfhost = tinyccPortableSelfhost hccBy.m2.precisely.m2;
             host.ghc.native.tinycc-riscv64 = tinyccBy.riscv64.host.ghc.native;
             host.ghc.native.reduced-allocator-aarch64 = pkgs.callPackage ./nix/tcc-reduced-allocator-test.nix {
               stdenvNoCC = rawStdenvNoCC;
